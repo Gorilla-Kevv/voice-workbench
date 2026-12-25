@@ -584,14 +584,11 @@ export function listModels(categoryKey: string): ModelEntry[] {
 }
 
 /**
- * 「未识别文件」：在类别目录里，**不属于任何模型**的散文件。
+ * 「未识别文件」：在类别目录里，**属于该类别可识别扩展名（`spec.allowed`）但未被任何模型认领**的文件。
  *
- * 为什么必须有这一路：改前散文件是被**静默丢弃**的 ——
- * `scanDir()` 看到目录里没有主权重就整个 `return []`，
- * 用户拖进去一个 `xxx.index`（没有配套的 `.pth`）或一个 `说明.txt`，
- * 界面上什么都不会出现，用户只会觉得「我明明放进去了」。
- *
- * 现在把它们单列出来并**说明缺什么**，而不是假装不存在。
+ * 只检视与本类别模型相关的扩展名（例如 GPT-SoVITS 仅检 `.ckpt` / `.pth`，
+ * RVC 仅检 `.pth` / `.index`），`.mp3` / `.wav` / `.jpg` / `.json` 等无关文件直接忽略，
+ * 避免目录里的试听音频、说明文档或其它格式把「未识别」列表淹没。
  */
 export function listStrays(categoryKey: string): ModelStrayFile[] {
   const spec = findCategory(categoryKey);
@@ -608,10 +605,10 @@ export function listStrays(categoryKey: string): ModelStrayFile[] {
   const recognized = spec.allowed.length > 0 ? spec.allowed.join(' / ') : '（该类别尚未定义可识别类型）';
   const hintFor = (reason: ModelStrayFile['reason']): string =>
     reason === 'no-primary'
-      ? `这个目录里没有主权重，所以整目录都没被识别 —— ${spec.label} 靠主权重认模型（可识别类型：${recognized}）`
+      ? `这个目录里没有主权重，所以未被识别 —— ${spec.label} 靠主权重认模型（仅检查：${recognized}）`
       : reason === 'reserved'
         ? `${spec.label} 的加载代码还没接入，目录里的文件暂时无法使用`
-        : `不属于 ${spec.label} 的文件类型（可识别：${recognized}），或与主权重不同名 —— 改名/补齐后刷新即可`;
+        : `未归入任何 ${spec.label} 模型（仅检查：${recognized}），可能与主权重不同名或多余 —— 改名/补齐后刷新即可`;
 
   const strays: ModelStrayFile[] = [];
   const seen = new Set<string>();
@@ -642,6 +639,9 @@ export function listStrays(categoryKey: string): ModelStrayFile[] {
         const base = path.basename(abs);
         // 隐藏文件与我们自己的 sidecar 不算「用户放错的东西」
         if (base.startsWith('.') || base.endsWith(META_NAME)) continue;
+        // 只检视本类别允许的权重/配套扩展名（如 GPT-SoVITS 仅 .ckpt / .pth），mp3 等其它文件直接忽略
+        const ext = path.extname(base).toLowerCase();
+        if (spec.allowed.length > 0 && !spec.allowed.includes(ext)) continue;
         seen.add(key);
         strays.push({
           name: base,

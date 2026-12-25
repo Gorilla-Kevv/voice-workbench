@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AlertTriangle, AudioLines, Download, Eraser, Flame, Loader2, Mic2, RefreshCw, Sparkles, Waves } from 'lucide-react';
+import { AlertTriangle, AudioLines, Check, Download, Eraser, Flame, Loader2, Mic2, RefreshCw, Sparkles, Waves } from 'lucide-react';
 import { toast } from 'sonner';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -7,7 +7,9 @@ import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Label } from '@/components/ui/label';
 import { ResourceBudget } from '@/components/features/ResourceBudget';
 import { SlimAudioPlayer } from '@/components/features/SlimAudioPlayer';
+import { ModelLoadPromptDialog } from '@/components/features/ModelLoadPromptDialog';
 import { markGuideEvent } from '@/hooks/useGuideProgress';
+import { usePageDraft } from '@/hooks/usePageDraft';
 import { focusBeforeRun } from '@/lib/arbiter';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
@@ -51,24 +53,42 @@ function base64ToUrl(base64: string, mime = 'audio/wav'): string {
  * 也因此现有音色库里的每条音色都能直接拿来用 —— 只取它的参考音频，
  * 转写文本不参与合成（页面里明确标注，避免「文本也要跟着改」的误解）。
  */
+interface NeteaseDraft extends Record<string, unknown> {
+  text: string;
+  lang: string;
+  quality: string;
+  refSource: RefSource;
+  voiceId: string;
+}
+
+const NETEASE_DEFAULT_DRAFT: NeteaseDraft = {
+  text: '这是网易 Confucius4-TTS 的零样本克隆合成：只需三秒参考音频，无需逐字转写文本。',
+  lang: 'zh',
+  quality: '',
+  refSource: 'upload',
+  voiceId: '',
+};
+
 export function NeteaseTtsPage({ onFallback }: { onFallback?: () => void } = {}) {
   const [catalog, setCatalog] = useState<NeteaseCatalog['tts'] | null>(null);
   const [engine, setEngine] = useState<NeteaseEngineStatus | null>(null);
-  const [text, setText] = useState('这是网易 Confucius4-TTS 的零样本克隆合成：只需三秒参考音频，无需逐字转写文本。');
-  const [lang, setLang] = useState('zh');
-  /** 速度 / 质量档位：优先用服务端 catalog 给的，拿不到再退回 'balanced' */
-  const [quality, setQuality] = useState('balanced');
-  const [refSource, setRefSource] = useState<RefSource>('upload');
+  const { draft, setField } = usePageDraft<NeteaseDraft>('netease-tts', NETEASE_DEFAULT_DRAFT);
+  const { text, lang, refSource, voiceId } = draft;
+  const quality = draft.quality || catalog?.default_quality || 'balanced';
+  const setText = useCallback((v: string) => setField('text', v), [setField]);
+  const setLang = useCallback((v: string) => setField('lang', v), [setField]);
+  const setRefSource = useCallback((v: RefSource) => setField('refSource', v), [setField]);
+  const setVoiceId = useCallback((v: string) => setField('voiceId', v), [setField]);
   const [file, setFile] = useState<File | null>(null);
   const [voices, setVoices] = useState<SovitsVoice[]>([]);
   const [voicesLoading, setVoicesLoading] = useState(false);
   /** 上一次拉取失败（服务停着 / 网络问题）；失败后不再自动重试，只给手动入口 */
   const [voicesFailed, setVoicesFailed] = useState(false);
-  const [voiceId, setVoiceId] = useState<string>('');
   const [loading, setLoading] = useState(false);
   const [elapsed, setElapsed] = useState(0);
   const [error, setError] = useState<RequestError | null>(null);
   const [warming, setWarming] = useState(false);
+  const [loadPromptOpen, setLoadPromptOpen] = useState(false);
   // 多条结果并存：每条独立保留音频与文本，可展开回听旧的（不再被下一次合成冲掉）
   const results = useResultStack<TtsResultItem>({
     limit: 12,
@@ -99,7 +119,6 @@ export function NeteaseTtsPage({ onFallback }: { onFallback?: () => void } = {})
           neteaseApi.ttsPipeline().catch(() => null),
         ]);
         setCatalog(catalogResult.tts);
-        if (catalogResult.tts.default_quality) setQuality(catalogResult.tts.default_quality);
         setEngine(pipeline);
       } catch (requestError) {
         // 服务没起 / 装到一半：页面保持可用，状态卡里给出原因（探活轮询由侧栏负责）
@@ -159,6 +178,22 @@ export function NeteaseTtsPage({ onFallback }: { onFallback?: () => void } = {})
       .catch(() => setEngine(null));
   }, []);
 
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onActivated = (event: Event) => {
+      if ((event as CustomEvent<string>).detail !== 'netease-tts') return;
+      refreshEngine();
+      loadVoices();
+    };
+    const onServiceChanged = () => refreshEngine();
+    window.addEventListener('page-activated', onActivated);
+    window.addEventListener('service-enabled-changed', onServiceChanged);
+    return () => {
+      window.removeEventListener('page-activated', onActivated);
+      window.removeEventListener('service-enabled-changed', onServiceChanged);
+    };
+  }, [refreshEngine, loadVoices]);
+
   const handleWarmup = async () => {
     setWarming(true);
     // 预热前先把 GPT-SoVITS 那边的常驻模型卸掉，显存整块留给主服务
@@ -191,18 +226,8 @@ export function NeteaseTtsPage({ onFallback }: { onFallback?: () => void } = {})
       });
   };
 
-  const handleSynthesize = () => {
+  const executeSynthesize = () => {
     const refFile = refSource === 'upload' ? file : null;
-    if (!text.trim()) return;
-    if (refSource === 'upload' && !refFile) {
-      toast.error('请先上传参考音频');
-      return;
-    }
-    if (refSource === 'voice' && !selectedVoice) {
-      toast.error('请先从音色库选择一条音色');
-      return;
-    }
-
     const run = async () => {
       setLoading(true);
       setElapsed(0);
@@ -263,9 +288,31 @@ export function NeteaseTtsPage({ onFallback }: { onFallback?: () => void } = {})
       } finally {
         stopTimer();
         setLoading(false);
+        refreshEngine();
       }
     };
     void run();
+  };
+
+  const handleSynthesize = () => {
+    const refFile = refSource === 'upload' ? file : null;
+    if (!text.trim()) return;
+    if (refSource === 'upload' && !refFile) {
+      toast.error('请先上传参考音频');
+      return;
+    }
+    if (refSource === 'voice' && !selectedVoice) {
+      toast.error('请先从音色库选择一条音色');
+      return;
+    }
+    if (!engine?.loaded) {
+      toast.warning('网易 Confucius4-TTS 尚未载入显存', {
+        description: '请先预热模型，或在弹窗中确认自动加载并合成。',
+      });
+      setLoadPromptOpen(true);
+      return;
+    }
+    executeSynthesize();
   };
 
   const ttsEntries: ResultStackEntry[] = results.entries.map((entry) => ({
@@ -357,13 +404,37 @@ export function NeteaseTtsPage({ onFallback }: { onFallback?: () => void } = {})
                 </Badge>
               ) : null}
               <div className="ml-auto flex gap-2">
-                <Button size="sm" variant="outline" onClick={handleWarmup} disabled={warming || Boolean(installMissing)}>
-                  {warming ? <Loader2 className="size-3.5 animate-spin" /> : <Flame className="size-3.5" />}
-                  预热引擎
+                <Button
+                  size="sm"
+                  variant="outline"
+                  className={cn(
+                    'h-7 text-xs',
+                    engine?.loaded && 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 opacity-100 dark:text-emerald-300',
+                  )}
+                  onClick={handleWarmup}
+                  disabled={warming || Boolean(installMissing) || Boolean(engine?.loaded)}
+                >
+                  {warming ? (
+                    <Loader2 className="size-3.5 animate-spin" />
+                  ) : engine?.loaded ? (
+                    <Check className="size-3.5" />
+                  ) : (
+                    <Flame className="size-3.5" />
+                  )}
+                  {warming ? '载入中…' : engine?.loaded ? '已加载' : '载入显存'}
                 </Button>
-                <Button size="sm" variant="ghost" onClick={handleUnload} disabled={!engine?.loaded}>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  className={cn(
+                    'h-7 text-xs',
+                    engine?.loaded && !warming && 'border-amber-500/50 text-amber-700 hover:bg-amber-500/10 dark:text-amber-300',
+                  )}
+                  onClick={handleUnload}
+                  disabled={!engine?.loaded || warming}
+                >
                   <Eraser className="size-3.5" />
-                  卸载引擎
+                  释放显存
                 </Button>
                 <Button size="sm" variant="ghost" onClick={refreshEngine} aria-label="刷新状态">
                   <RefreshCw className="size-3.5" />
@@ -517,7 +588,11 @@ export function NeteaseTtsPage({ onFallback }: { onFallback?: () => void } = {})
               size="lg"
             >
               {loading ? <Loader2 className="size-4 animate-spin" /> : <Sparkles className="size-4" />}
-              {loading ? `正在合成，已等待 ${elapsed} 秒（首次需加载模型）` : '开始合成'}
+              {loading
+                ? `正在合成，已等待 ${elapsed} 秒（首次需加载模型）`
+                : !engine?.loaded
+                  ? '开始合成（未载入显存）'
+                  : '开始合成'}
             </Button>
 
             <div className="flex flex-wrap gap-1.5">
@@ -587,6 +662,18 @@ export function NeteaseTtsPage({ onFallback }: { onFallback?: () => void } = {})
           </CardContent>
         </Card>
       </div>
+      <ModelLoadPromptDialog
+        open={loadPromptOpen}
+        onOpenChange={setLoadPromptOpen}
+        modelName="网易 Confucius4-TTS"
+        requiredVramMb={5120}
+        busy={warming}
+        onWarmupOnly={() => void handleWarmup()}
+        onLoadAndSynth={() => {
+          toast.info('正在自动加载网易 Confucius4-TTS 并开始合成，首次加载需数十秒…');
+          executeSynthesize();
+        }}
+      />
     </div>
   );
 }

@@ -70,12 +70,15 @@ class Gsv5Engine:
         self.lock = threading.Lock()
         self.loaded_variant: str | None = None
         self.loaded_at: float | None = None
+        self.loading_variant: str | None = None
         self.tts_pipeline = None
 
     def status(self) -> dict:
         return {
             "loaded": self.loaded_variant is not None,
             "variant": self.loaded_variant,
+            "loading": self.loading_variant is not None,
+            "loading_variant": self.loading_variant,
             "loaded_at": self.loaded_at,
             "required_vram_mb": REQUIRED_VRAM_MB.get(self.loaded_variant) if self.loaded_variant else None,
             "vram_free_mb": free_vram_mb(),
@@ -114,21 +117,24 @@ class Gsv5Engine:
 
             device = self.settings.device
             req_mb = REQUIRED_VRAM_MB.get(variant, 3072)
-            if device == "cuda" and torch.cuda.is_available():
-                free_mb = free_vram_mb(force=True)
-                if free_mb is not None and free_mb < req_mb:
-                    raise Gsv5Error(
-                        "VRAM_INSUFFICIENT",
-                        f"显存不足：当前空闲 {free_mb} MB，加载 GPT-SoVITS {variant} 需要约 {req_mb} MB。",
-                        hint="请关闭其它占显存程序，或卸载其它模型常驻。",
-                        status=503,
-                    )
-
-            self.ensure_upstream_on_path()
             start_t = time.time()
-            self._release_locked()
-
+            self.loading_variant = variant
             try:
+                # 切换变体时必须先释放旧模型再做显存准入检查，避免自己占的显存把自己拦住
+                if self.tts_pipeline is not None:
+                    self._release_locked()
+
+                if device == "cuda" and torch.cuda.is_available():
+                    free_mb = free_vram_mb(force=True)
+                    if free_mb is not None and free_mb < req_mb:
+                        raise Gsv5Error(
+                            "VRAM_INSUFFICIENT",
+                            f"显存不足：当前空闲 {free_mb} MB，加载 GPT-SoVITS {variant} 需要约 {req_mb} MB。",
+                            hint="请关闭其它占显存程序，或卸载其它模型常驻。",
+                            status=503,
+                        )
+
+                self.ensure_upstream_on_path()
                 from TTS_infer_pack.TTS import TTS, TTS_Config
 
                 # 上游 TTS_Config 只接受 dict/str；version 必须是具体变体名（不接受 "custom"），
@@ -149,9 +155,14 @@ class Gsv5Engine:
                 self.tts_pipeline = TTS(cfg)
                 self.loaded_variant = variant
                 self.loaded_at = time.time()
+            except Gsv5Error:
+                self._release_locked()
+                raise
             except Exception as e:
                 self._release_locked()
                 raise Gsv5Error("LOAD_FAILED", f"加载 v5 变体 {variant} 失败：{e}", status=500) from e
+            finally:
+                self.loading_variant = None
 
             load_sec = round(time.time() - start_t, 2)
             return {"loaded": True, "variant": variant, "reused": False, "load_sec": load_sec}

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AudioLines,
+  Check,
   Dices,
   Download,
   Flame,
@@ -17,11 +18,13 @@ import { TermTip } from '@/components/features/TermTip';
 import { Slider } from '@/components/ui/slider';
 import { ResourceBudget } from '@/components/features/ResourceBudget';
 import { ErrorAlert } from '@/components/features/ErrorAlert';
+import { ModelLoadPromptDialog } from '@/components/features/ModelLoadPromptDialog';
 import { ResultStack, type ResultStackEntry } from '@/components/features/ResultStack';
 import { SlimAudioPlayer } from '@/components/features/SlimAudioPlayer';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Textarea } from '@/components/ui/textarea';
+import { usePageDraft } from '@/hooks/usePageDraft';
 import { useResultStack } from '@/hooks/useResultStack';
 import { RequestError } from '@/lib/errors';
 import { focusBeforeRun } from '@/lib/arbiter';
@@ -71,13 +74,52 @@ function base64ToUrl(base64: string): string {
  * 「服务端是真源」贯穿全页：步数档、emoji 表、caption 预设、护栏参数全部来自
  * `/v1/catalog`，前端不抄常量 —— 服务端换档，界面跟着变，不需要改前端。
  */
+interface IrodoriDraft extends Record<string, unknown> {
+  text: string;
+  caption: string;
+  schedule: 'linear' | 'sway';
+  steps: number | null;
+  durationScale: number | null;
+  seed: number | null;
+  refSource: RefSource;
+  speakerId: string;
+  voiceId: string;
+  refPath: string;
+}
+
+const IRODORI_DEFAULT_DRAFT: IrodoriDraft = {
+  text: 'これは日本語の音声合成のテストです。今日はいい天気ですね。',
+  caption: '',
+  schedule: 'linear',
+  steps: null,
+  durationScale: null,
+  seed: null,
+  refSource: 'speaker',
+  speakerId: '',
+  voiceId: '',
+  refPath: '',
+};
+
 export function IrodoriTtsPage() {
   const [catalog, setCatalog] = useState<IrodoriCatalog | null>(null);
   const [health, setHealth] = useState<IrodoriHealth | null>(null);
   const [speakers, setSpeakers] = useState<IrodoriSpeaker[]>([]);
   const [voices, setVoices] = useState<SovitsVoice[]>([]);
 
-  const [text, setText] = useState('これは日本語の音声合成のテストです。今日はいい天気ですね。');
+  const { draft, setField } = usePageDraft<IrodoriDraft>('irodori-tts', IRODORI_DEFAULT_DRAFT);
+  const { text, caption, schedule, steps, durationScale, seed, refSource, speakerId, voiceId, refPath } = draft;
+  const setText = useCallback((v: string | ((prev: string) => string)) => setField('text', v), [setField]);
+  const setCaption = useCallback((v: string) => setField('caption', v), [setField]);
+  const setSchedule = useCallback((v: 'linear' | 'sway') => setField('schedule', v), [setField]);
+  const setSteps = useCallback((v: number | null) => setField('steps', v), [setField]);
+  const setDurationScale = useCallback((v: number | null) => setField('durationScale', v), [setField]);
+  const setSeed = useCallback((v: number | null) => setField('seed', v), [setField]);
+  const setRefSource = useCallback((v: RefSource) => setField('refSource', v), [setField]);
+  const setSpeakerId = useCallback((v: string) => setField('speakerId', v), [setField]);
+  const setVoiceId = useCallback((v: string) => setField('voiceId', v), [setField]);
+  const setRefPath = useCallback((v: string) => setField('refPath', v), [setField]);
+  const [loadPromptOpen, setLoadPromptOpen] = useState(false);
+
   const textRef = useRef<HTMLTextAreaElement | null>(null);
 
   /** emoji 是官方风格标记：插到光标位置，放在句中/句尾都能修饰前一句。 */
@@ -96,16 +138,6 @@ export function IrodoriTtsPage() {
       textarea.setSelectionRange(cursor, cursor);
     });
   };
-  const [caption, setCaption] = useState('');
-  const [schedule, setSchedule] = useState<'linear' | 'sway'>('linear');
-  const [steps, setSteps] = useState<number | null>(null);
-  const [durationScale, setDurationScale] = useState<number | null>(null);
-  const [seed, setSeed] = useState<number | null>(null);
-
-  const [refSource, setRefSource] = useState<RefSource>('speaker');
-  const [speakerId, setSpeakerId] = useState('');
-  const [voiceId, setVoiceId] = useState('');
-  const [refPath, setRefPath] = useState('');
 
   const [loading, setLoading] = useState(false);
   const [warming, setWarming] = useState(false);
@@ -146,6 +178,25 @@ export function IrodoriTtsPage() {
     })();
     return () => {
       cancelled = true;
+    };
+  }, [refreshSpeakers]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const refresh = () => {
+      void irodoriApi.health().then(setHealth).catch(() => null);
+      void voiceApi.listVoices().then((res) => setVoices(res.voices ?? [])).catch(() => null);
+      void refreshSpeakers();
+    };
+    const onActivated = (event: Event) => {
+      if ((event as CustomEvent<string>).detail !== 'irodori-tts') return;
+      refresh();
+    };
+    window.addEventListener('page-activated', onActivated);
+    window.addEventListener('service-enabled-changed', refresh);
+    return () => {
+      window.removeEventListener('page-activated', onActivated);
+      window.removeEventListener('service-enabled-changed', refresh);
     };
   }, [refreshSpeakers]);
 
@@ -231,7 +282,7 @@ export function IrodoriTtsPage() {
    * 用的是**上次撞长尾的那份 payload** 加上服务端建议的步数，而不是当前表单
    * （用户可能在失败后改过文本/参数，重试就该重试失败的那一次，别偷偷换成新参数）。
    */
-  const synth = (override?: IrodoriSynthPayload) => {
+  const executeSynth = (override?: IrodoriSynthPayload) => {
     setError(null);
     setLoading(true);
     void (async () => {
@@ -270,6 +321,17 @@ export function IrodoriTtsPage() {
         void irodoriApi.health().then(setHealth).catch(() => null);
       }
     })();
+  };
+
+  const synth = (override?: IrodoriSynthPayload) => {
+    if (!override && health && !health.loaded) {
+      toast.warning('Irodori-TTS 尚未载入显存', {
+        description: '请先载入显存，或在弹窗中确认自动加载并合成。',
+      });
+      setLoadPromptOpen(true);
+      return;
+    }
+    executeSynth(override);
   };
 
   const warmup = async () => {
@@ -419,18 +481,30 @@ export function IrodoriTtsPage() {
                   <Button
                     variant="outline"
                     size="sm"
-                    className="h-7 text-xs"
-                    disabled={warming || health.loaded}
+                    className={cn(
+                      'h-7 text-xs',
+                      health.loaded && 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 opacity-100 dark:text-emerald-300',
+                    )}
+                    disabled={warming || health.loaded || !health.weights.ready}
                     onClick={() => void warmup()}
                   >
-                    {warming ? <Loader2 className="size-3 animate-spin" /> : null}
-                    预热
+                    {warming ? (
+                      <Loader2 className="size-3 animate-spin" />
+                    ) : health.loaded ? (
+                      <Check className="size-3" />
+                    ) : (
+                      <Flame className="size-3" />
+                    )}
+                    {warming ? '载入中…' : health.loaded ? '已加载' : '载入显存'}
                   </Button>
                   <Button
-                    variant="ghost"
+                    variant="outline"
                     size="sm"
-                    className="h-7 text-xs"
-                    disabled={!health.loaded}
+                    className={cn(
+                      'h-7 text-xs',
+                      health.loaded && !warming && 'border-amber-500/50 text-amber-700 hover:bg-amber-500/10 dark:text-amber-300',
+                    )}
+                    disabled={!health.loaded || warming}
                     onClick={() => void unload()}
                   >
                     释放显存
@@ -640,7 +714,7 @@ export function IrodoriTtsPage() {
               onClick={() => synth()}
             >
               {loading ? <Loader2 className="size-4 animate-spin" /> : <Play className="size-4" />}
-              {loading ? '合成中…' : '合成'}
+              {loading ? '合成中…' : health && !health.loaded ? '合成（未载入显存）' : '合成'}
             </Button>
             {timedOutPayload ? (
               <p className="text-[11px] text-amber-700 dark:text-amber-300">
@@ -736,6 +810,18 @@ export function IrodoriTtsPage() {
           </CardContent>
         </Card>
       </div>
+      <ModelLoadPromptDialog
+        open={loadPromptOpen}
+        onOpenChange={setLoadPromptOpen}
+        modelName="Irodori-TTS"
+        requiredVramMb={4700}
+        busy={warming}
+        onWarmupOnly={() => void warmup()}
+        onLoadAndSynth={() => {
+          toast.info('正在自动载入 Irodori-TTS 并开始合成，首次加载需数十秒…');
+          executeSynth();
+        }}
+      />
     </div>
   );
 }

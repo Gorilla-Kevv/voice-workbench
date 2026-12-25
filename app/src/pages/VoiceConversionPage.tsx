@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AlertTriangle, Loader2, Upload, Waves } from 'lucide-react';
+import { AlertTriangle, Check, Loader2, Upload, Waves } from 'lucide-react';
 import { toast } from 'sonner';
 import { RequestError } from '@/lib/errors';
 import { dropHighlight, applyFilesToInput, useFileDrop } from '@/hooks/useFileDrop';
@@ -192,8 +192,23 @@ export function VoiceConversionPage({ onGoSettings }: { onGoSettings?: () => voi
 
 function EngineBadge({ catalog, onRefresh, accent }: { catalog: VcCatalog | null; onRefresh: () => void; accent: string }) {
   const engine = catalog?.engine;
+  const [unloading, setUnloading] = useState(false);
+
+  const unload = async () => {
+    setUnloading(true);
+    try {
+      await vcApi.unloadModel();
+      toast.success('已释放 RVC 显存');
+      onRefresh();
+    } catch (cause) {
+      toast.error('释放显存失败', { description: cause instanceof Error ? cause.message : String(cause) });
+    } finally {
+      setUnloading(false);
+    }
+  };
+
   return (
-    <div className="flex items-center gap-2">
+    <div className="flex flex-wrap items-center gap-2">
       {engine?.loaded ? (
         <Badge variant="secondary" className="gap-1.5 font-mono text-[11px]">
           <span className={`size-1.5 rounded-full bg-current ${accent}`} />
@@ -201,10 +216,22 @@ function EngineBadge({ catalog, onRefresh, accent }: { catalog: VcCatalog | null
         </Badge>
       ) : (
         <Badge variant="outline" className="gap-1.5 text-[11px] text-muted-foreground">
-          <Loader2 className="size-3 animate-spin" />
           未加载音色（选择模型后自动加载）
         </Badge>
       )}
+      <Button
+        variant="outline"
+        size="sm"
+        className={cn(
+          'h-7 text-xs',
+          engine?.loaded && !unloading && 'border-amber-500/50 text-amber-700 hover:bg-amber-500/10 dark:text-amber-300',
+        )}
+        disabled={!engine?.loaded || unloading}
+        onClick={() => void unload()}
+      >
+        {unloading ? <Loader2 className="size-3 animate-spin" /> : null}
+        {unloading ? '释放中…' : '释放显存'}
+      </Button>
       <Button variant="ghost" size="sm" className="h-7 text-xs text-muted-foreground" onClick={onRefresh}>
         刷新
       </Button>
@@ -253,6 +280,7 @@ function ModelLibrary({
 
   /** 采样率 / 版本 / F0 这些只有引擎侧读得出来，按 id 回查补上（不因为换源就丢信息） */
   const metaById = useMemo(() => new Map((catalog?.models ?? []).map((item) => [item.id, item])), [catalog]);
+  const loadedKey = catalog?.engine?.loaded ? catalog.engine.name : null;
 
   const upload = async () => {
     const weight = weightRef.current?.files?.[0];
@@ -322,6 +350,7 @@ function ModelLibrary({
                 key={entry.id}
                 entry={entry}
                 meta={metaById.get(engineKeyOf(entry)) ?? null}
+                loaded={loadedKey === engineKeyOf(entry)}
                 accent={accent}
                 onChanged={onChanged}
               />
@@ -355,12 +384,14 @@ function ModelLibrary({
 function ModelCard({
   entry,
   meta,
+  loaded,
   accent,
   onChanged,
 }: {
   entry: ModelEntry;
   /** 引擎侧读得出来的补充信息（采样率 / 版本 / F0），拿不到就只显示文件信息 */
   meta: VcModel | null;
+  loaded: boolean;
   accent: string;
   onChanged: () => void;
 }) {
@@ -401,8 +432,20 @@ function ModelCard({
         </p>
       </div>
       <div className="flex shrink-0 items-center gap-1">
-        <Button size="sm" className={`h-7 text-xs ${accent}`} disabled={loading} onClick={() => void load()}>
-          {loading ? <Loader2 className="size-3 animate-spin" /> : '热加载'}
+        <Button
+          size="sm"
+          variant={loaded ? 'outline' : 'default'}
+          className={cn(
+            'h-7 text-xs',
+            loaded
+              ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 opacity-100 dark:text-emerald-300'
+              : accent,
+          )}
+          disabled={loading || loaded}
+          onClick={() => void load()}
+        >
+          {loading ? <Loader2 className="size-3 animate-spin" /> : loaded ? <Check className="size-3" /> : null}
+          {loading ? '加载中…' : loaded ? '已加载' : '热加载'}
         </Button>
         <Button
           size="sm"

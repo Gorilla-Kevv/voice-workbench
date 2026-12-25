@@ -7,6 +7,81 @@
 
 ---
 
+## [2026-12-26 BY Antigravity] 修复 GSV5 变体切换自锁 + 统一全站「已加载 / 释放显存」按钮状态
+
+- **原因**：
+  1. `gsv5/app/gsv5_engine.py::load()` 先做 `free_vram_mb < req_mb` 准入检查、再调用 `_release_locked()` 卸旧模型，导致从 `v5turbo` 切换加载 `v5dev` 时被自己占用的显存拦下；
+  2. `Gsv5Page` 等多页的「载入显存 / 释放显存」按钮未区分「已加载 / 变体不一致 / 载入中 / 可释放」状态（加载完仍可点、释放按钮为无框 ghost），且 `Gsv5Page` 下拉变体与顶部按钮缺少直观绑定提示。
+- **文件改动**：
+  - `gsv5/app/gsv5_engine.py`：`load()` 在切换变体时先 `_release_locked()` 释放旧模型，再执行 `free_vram_mb(force=True)` 准入检查（异常分支统一释放并清 `loading_variant`）。
+  - `app/src/pages/Gsv5Page.tsx`：按当前所选 `variant` 计算 `variantWeightsReady`、`isVariantLoaded`、`isMismatchedLoaded`；顶部按钮支持「载入 `<variant>` 到显存 / 切换载入 `<variant>` / 已加载 `<variant>`（绿框禁用）」；新增 `handleUnload` 显式错误提示；`释放显存` 改为带琥珀边框的可点击 `outline` 按钮；变体下拉下方在显存不一致时补充切换指引。
+  - `app/src/pages/{CosyvoiceTtsPage,IrodoriTtsPage,NeteaseTtsPage,IndexttsTtsPage}.tsx`：统一「载入显存 / 已加载（绿框禁用）」与带框「释放显存」按钮样式与禁用态。
+  - `app/src/pages/VoiceConversionPage.tsx`：`ModelCard` 感知 `loaded` 并显示「已加载（绿框禁用）」，`EngineBadge` 去除未加载态误导性转圈动画并补齐带框「释放显存」按钮。
+- **验证（离线，未启停用户当前运行服务）**：`npm run typecheck`、`npm --prefix app run lint`、`npm run build`、`py_compile gsv5/app/gsv5_engine.py` 及离线单测验证 `Gsv5Engine.load('v5dev')` 先 `_release_locked()` 再查显存。
+- **注意**：`gsv5/app/gsv5_engine.py` 改动需重启 `gsv5` 服务后生效；前端改动刷新浏览器即可生效。
+- **回滚方式**：`git checkout --` 上述文件。
+
+---
+
+## [2026-12-26 BY Antigravity] 模型注册表 `listStrays` 仅检视本类别允许的模型扩展名
+
+- **原因**：原 `listStrays` 会把目录内所有非隐藏文件（如 `.mp3`/`.wav`/`.jpg`/`.json`/`.msvc` 等）都列入「未识别文件」，导致 `gpt-sovits` 类别出现数百条无关提示。
+- **文件改动**：`server/src/services/modelRegistry.ts` — `listStrays` 按 `spec.allowed` 过滤扩展名（GPT-SoVITS 仅检查 `.ckpt` / `.pth`，RVC 仅检查 `.pth` / `.index`，DDSP-SVC 仅检查 `.pt` / `.yaml` / `.yml`），其余扩展名直接跳过，不加入 `strays`；同步更新注释与 `hint` 文案。
+- **验证（离线）**：`npm --prefix server run typecheck`、`npm --prefix server run build`、临时 `MODELS_DIR` 断言验证 + `verify_p1_gateway.mts` 7/7。
+- **注意**：需重启网关使后端扫描逻辑生效。
+- **回滚方式**：`git checkout -- server/src/services/modelRegistry.ts`。
+
+---
+
+## [2026-12-26 BY Antigravity] 模型类别面板「未识别文件」改为默认折叠可滚动区域
+
+- **原因**：当目录下未识别文件较多（如上百个）时，默认全量展开会把正常模型列表挤到很下方，不利于翻阅。
+- **文件改动**：`app/src/components/features/ModelCategoryPanel.tsx` — 将「未识别文件」卡片改为默认折叠的可点击展开容器（顶部提示条同步增加「展开/收起」快捷按钮），展开后内部限高滚动（`max-h-96 overflow-y-auto`）。
+- **验证（离线）**：`npm --prefix app run typecheck`、`npm --prefix app run lint`、`npm --prefix app run build`。
+- **回滚方式**：`git checkout -- app/src/components/features/ModelCategoryPanel.tsx`。
+
+---
+
+## [2026-12-26 BY Antigravity] 未载入显存合成提醒 + 全局页面 keep-alive / 草稿暂存 + 移除仲裁后台强卸心跳
+
+- **原因**：
+  1. 在 GPT-SoVITS v5 等页面点击「开始合成」时，模型未载入显存（或变体不一致）缺乏明确前置提示；
+  2. 切换页面时 `App.tsx` 条件卸载组件导致编辑内容丢失；同时 `arbiter.ts` 持有期内的 15 秒 `setInterval` 后台心跳会在另一服务刚加载模型后静默发 `/v1/unload` 将其踢出显存。
+- **文件改动**：
+  - **后端防静默卸载与加载态透出**：
+    - `server/src/services/arbiter.ts`：移除 `arm()` 内 15 秒重复发 `/v1/unload` 的 `setInterval` 心跳（改为到期自动 `disarm()` 的 `setTimeout`），保留 `focus()` 时的立即让位。
+    - `gsv5/app/gsv5_engine.py` + `app/src/types/gsv5.ts`：`status()` 暴露 `loading` 与 `loading_variant`，加载期间置于 `try/finally` 内维护。
+  - **公共前端底座**：
+    - 新增 `app/src/hooks/usePageDraft.ts`（`sessionStorage` `vw:draft:*` 表单草稿暂存）。
+    - 新增 `app/src/components/features/ModelLoadPromptDialog.tsx`（统一「未载入显存 / 变体不一致」提示弹窗：取消 / 仅载入显存 / 自动载入并合成）。
+  - **全局页面 keep-alive**：
+    - `app/src/App.tsx`：全 18 页改为懒挂载 keep-alive（`visitedPages` + `hidden`），切页广播 `page-activated` 事件而不卸载页面。
+    - `app/src/pages/SettingsPage.tsx`：新增 `visible` prop，隐藏时暂停 30s 轮询，切回可见时立即刷新并支持锚点滚动。
+  - **各合成页接入未载入提示与草稿暂存**：
+    - `app/src/pages/Gsv5Page.tsx`：接入 `usePageDraft('gsv5')`、`ModelLoadPromptDialog`、状态徽标（未载入 / 正在载入 / 已载入）与 2s 加载态轮询；切换变体不一致或未载入时弹窗提醒。
+    - `app/src/pages/CosyvoiceTtsPage.tsx`、`IrodoriTtsPage.tsx`、`IndexttsTtsPage.tsx`（含单段与分段）、`NeteaseTtsPage.tsx`：接入 `usePageDraft` 与 `ModelLoadPromptDialog`，切回本页仅刷新健康/音色而不覆盖草稿。
+    - `app/src/pages/SynthesisPage.tsx`：接入 `usePageDraft('mimo-synthesis')`。
+- **验证（离线，未启停用户当前运行的 GPU 服务）**：
+  - `npm run typecheck`（app + server）：通过；
+  - `npm --prefix app run lint`：**0 错误、0 警告**；
+  - `npm run build`（app + server）：通过；
+  - `py_compile gsv5/app/gsv5_engine.py`：通过；
+  - `verify_p1_gateway.mts` 7/7、`verify_p2_phase3.mts` 4/4 通过。
+- **注意**：`server/src/services/arbiter.ts` 改动需重启网关后生效；`gsv5/app/gsv5_engine.py` 的 `loading` 字段需下次重启 `gsv5` 服务后生效；前端改动刷新浏览器（dev）或重启托管服务即可生效。
+- **回滚方式**：`git checkout --` 上述修改文件并删除 `usePageDraft.ts`、`ModelLoadPromptDialog.tsx`。
+
+---
+
+## [2026-12-26 BY Antigravity] GPT-SoVITS v5 合成页音色库模式自动读取参考文本与语种
+
+- **原因**：音色库导入时已包含参考转写文本（`prompt_text`）与参考语种（`prompt_lang`），`Gsv5Page` 在「音色库」Tab 下仍重复展示输入框且会覆盖服务端解析结果。
+- **文件改动**：
+  - `app/src/pages/Gsv5Page.tsx`：改用 `voiceApi.listVoices()` 加载完整 `SovitsVoice[]`（移除内联 `VoiceSelect`）；「音色库」Tab 下隐藏冗余的 `参考音频转写` / `参考语种` 输入框，改为只读预览卡展示自动读取的语种、时长、转写文本及警告；提交合成时 `refSource === 'voice'` 仅传 `ref_voice`，由 `gsv5/app/api.py` 直接从 `voicelib/voices.json` 读取 `prompt_text`/`prompt_lang`。「本地路径」Tab 保留原输入框。
+- **验证（离线）**：`npm --prefix app run typecheck`、`npm --prefix app run lint`、`npm --prefix app run build`。
+- **回滚方式**：`git checkout -- app/src/pages/Gsv5Page.tsx`。
+
+---
+
 ## [2026-12-25 BY Antigravity] 阶段三 架构收敛、死代码与 lint 清零、P2 性能/逻辑修复与核心文档同步
 
 - **文件改动**：

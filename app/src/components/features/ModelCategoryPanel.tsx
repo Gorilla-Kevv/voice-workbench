@@ -2,6 +2,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Check,
+  ChevronDown,
+  ChevronRight,
   Copy,
   FileWarning,
   FolderOpen,
@@ -76,6 +78,8 @@ export function ModelCategoryPanel({ category, info, onChanged }: ModelCategoryP
   const [models, setModels] = useState<ModelEntry[]>([]);
   /** 目录里「不构成模型」的散文件 —— 不能静默丢弃，否则用户以为没放进去 */
   const [strays, setStrays] = useState<ModelStrayFile[]>([]);
+  /** 默认折叠未识别文件列表，避免数量较多时淹没正常模型 */
+  const [straysExpanded, setStraysExpanded] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
@@ -440,9 +444,18 @@ export function ModelCategoryPanel({ category, info, onChanged }: ModelCategoryP
           ) : null}
 
           {strays.length > 0 ? (
-            <div className="flex items-start gap-2 rounded-md border border-amber-500/40 bg-amber-500/5 px-2.5 py-1.5 text-[11px] text-amber-700 dark:text-amber-400">
-              <FileWarning className="mt-0.5 size-3 shrink-0" />
-              <p>目录里还有 {strays.length} 个文件不构成模型（已单列在下方，附修复提示）。</p>
+            <div className="flex items-start justify-between gap-2 rounded-md border border-amber-500/40 bg-amber-500/5 px-2.5 py-1.5 text-[11px] text-amber-700 dark:text-amber-400">
+              <div className="flex items-start gap-2">
+                <FileWarning className="mt-0.5 size-3 shrink-0" />
+                <p>目录里还有 {strays.length} 个文件不构成模型（已单列在下方，默认折叠，可展开查看修复提示）。</p>
+              </div>
+              <button
+                type="button"
+                className="shrink-0 underline underline-offset-2 hover:opacity-80"
+                onClick={() => setStraysExpanded((prev) => !prev)}
+              >
+                {straysExpanded ? '收起' : '展开'}
+              </button>
             </div>
           ) : null}
 
@@ -486,42 +499,62 @@ export function ModelCategoryPanel({ category, info, onChanged }: ModelCategoryP
       ) : null}
 
       {strays.length > 0 ? (
-        <Card className="border-amber-500/30">
-          <CardHeader className="p-3.5 pb-2">
-            <CardTitle className="flex items-center gap-1.5 text-xs">
-              <FileWarning className="size-3.5" /> 未识别文件（{strays.length}）
-            </CardTitle>
-            <CardDescription className="text-[11px]">
-              这些文件确实在类别目录里，但不构成模型 —— 列出来是为了不让你以为「放进去了却没生效」。
-            </CardDescription>
-          </CardHeader>
-          <CardContent className="space-y-1.5 p-3.5 pt-0">
-            {strays.map((stray) => (
-              <div key={stray.abs} className="rounded-md bg-muted/40 px-2 py-1.5">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="truncate font-mono text-[11px]">{stray.rel}</span>
-                  <span className="shrink-0 text-[11px] text-muted-foreground">{formatBytes(stray.bytes)}</span>
-                </div>
-                <p className="mt-0.5 text-[11px] text-amber-700 dark:text-amber-400">{stray.hint}</p>
-                <button
-                  type="button"
-                  className="mt-0.5 block w-full truncate text-left font-mono text-[11px] text-muted-foreground transition hover:text-foreground"
-                  title="点击复制完整路径"
-                  onClick={() => void copyText(stray.abs)}
-                >
-                  {copied === stray.abs ? (
-                    <span className="inline-flex items-center gap-1 text-emerald-600 dark:text-emerald-400">
-                      <Check className="size-3" /> 已复制
-                    </span>
-                  ) : (
-                    <span className="inline-flex items-center gap-1">
-                      <Copy className="size-3 shrink-0" /> {stray.abs}
-                    </span>
-                  )}
-                </button>
+        <Card className="overflow-hidden border-amber-500/30">
+          <button
+            type="button"
+            aria-expanded={straysExpanded}
+            onClick={() => setStraysExpanded((prev) => !prev)}
+            className="flex w-full items-start justify-between gap-3 p-3.5 text-left transition hover:bg-muted/30"
+          >
+            <div className="min-w-0">
+              <div className="flex items-center gap-1.5 text-xs font-semibold leading-none tracking-tight">
+                {straysExpanded ? (
+                  <ChevronDown className="size-3.5 shrink-0 text-muted-foreground" />
+                ) : (
+                  <ChevronRight className="size-3.5 shrink-0 text-muted-foreground" />
+                )}
+                <FileWarning className="size-3.5 shrink-0" />
+                未识别文件（{strays.length}）
               </div>
-            ))}
-          </CardContent>
+              <p className="mt-1.5 pl-5 text-[11px] text-muted-foreground">
+                这些文件确实在类别目录里，但不构成模型 —— 列出来是为了不让你以为「放进去了却没生效」。
+              </p>
+            </div>
+            <span className="shrink-0 text-[11px] text-amber-700 dark:text-amber-400">
+              {straysExpanded ? '收起' : '展开查看'}
+            </span>
+          </button>
+          {straysExpanded ? (
+            <CardContent className="p-3.5 pt-0">
+              <div className="max-h-96 space-y-1.5 overflow-y-auto pr-1">
+                {strays.map((stray) => (
+                  <div key={stray.abs} className="rounded-md bg-muted/40 px-2 py-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="truncate font-mono text-[11px]">{stray.rel}</span>
+                      <span className="shrink-0 text-[11px] text-muted-foreground">{formatBytes(stray.bytes)}</span>
+                    </div>
+                    <p className="mt-0.5 text-[11px] text-amber-700 dark:text-amber-400">{stray.hint}</p>
+                    <button
+                      type="button"
+                      className="mt-0.5 block w-full truncate text-left font-mono text-[11px] text-muted-foreground transition hover:text-foreground"
+                      title="点击复制完整路径"
+                      onClick={() => void copyText(stray.abs)}
+                    >
+                      {copied === stray.abs ? (
+                        <span className="inline-flex items-center gap-1 text-emerald-600 dark:text-emerald-400">
+                          <Check className="size-3" /> 已复制
+                        </span>
+                      ) : (
+                        <span className="inline-flex items-center gap-1">
+                          <Copy className="size-3 shrink-0" /> {stray.abs}
+                        </span>
+                      )}
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </CardContent>
+          ) : null}
         </Card>
       ) : null}
 

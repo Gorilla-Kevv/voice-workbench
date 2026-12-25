@@ -202,6 +202,14 @@ function App() {
   // 网易是主服务，落地页就是它（免转写克隆 + 14 语种）。
   // 它不可用时**不静默降级**：页面会明确报错并给出切到 GPT-SoVITS 的入口（见 NeteaseTtsPage）。
   const [active, setActive] = useState<NavKey>('netease-tts');
+  const [visitedPages, setVisitedPages] = useState<NavKey[]>(['netease-tts']);
+  const navigateTo = useCallback((next: NavKey) => {
+    setActive(next);
+    setVisitedPages((prev) => (prev.includes(next) ? prev : [...prev, next]));
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent<NavKey>('page-activated', { detail: next }));
+    }
+  }, []);
   const [health, setHealth] = useState<HealthInfo | null>(null);
   const [presets, setPresets] = useState<PresetVoice[]>(FALLBACK_PRESET_VOICES);
   const [sovitsState, setSovitsState] = useState<SovitsLinkState>('checking');
@@ -656,17 +664,18 @@ function App() {
   const maxTextLength = health?.limits.maxTextLength ?? 3000;
 
   /** 依赖 GPT-SoVITS 的页面用它把用户送到设置页开服务 */
-  const goSettings = useCallback(() => setActive('settings'), []);
+  const goSettings = useCallback(() => navigateTo('settings'), [navigateTo]);
 
   // 侧栏状态卡点击 → 设置页对应锚点（滚动 + 高亮）。
-  // 用 state 传而不是 hash 路由：设置页是条件渲染，挂载时读一次即可。
+  // 页面已改为 keep-alive 常驻：通过 section 变化与 visible 一起触发滚动消费。
   const [settingsSection, setSettingsSection] = useState<string | null>(null);
-  const goSettingsSection = useCallback((section: string) => {
-    // 已在设置页时 setActive 不触发重挂载，靠 section 变化自己滚；
-    // 不在设置页时先切页，SettingsPage 挂载后再消费这个锚点
-    setSettingsSection(section);
-    setActive('settings');
-  }, []);
+  const goSettingsSection = useCallback(
+    (section: string) => {
+      setSettingsSection(section);
+      navigateTo('settings');
+    },
+    [navigateTo],
+  );
 
   // 启动预加载：偏好为 'ask' 时弹选择框（谁当主力由使用测试定，不预设）；
   // 若是具体模型，网关启动时已经自己加载了，这里不打扰用户。
@@ -688,7 +697,7 @@ function App() {
     <TooltipProvider delayDuration={200}>
       <AppShell
         active={active}
-        onNavigate={setActive}
+        onNavigate={navigateTo}
         hasServerKey={health?.hasServerKey ?? false}
         hasUserKey={Boolean(settings.apiKey.trim())}
         theme={theme}
@@ -703,63 +712,123 @@ function App() {
           <KeyGate
             hasServerKey={health?.hasServerKey ?? false}
             hasUserKey={Boolean(settings.apiKey.trim())}
-            onGoSettings={() => setActive('settings')}
+            onGoSettings={() => navigateTo('settings')}
           />
         ) : null}
 
-        {active === 'synthesis' ? (
-          <SynthesisPage
-            presets={presets}
-            settings={settings}
-            controller={presetController}
-            maxTextLength={maxTextLength}
-          />
+        {/* 懒挂载 keep-alive：首次访问后切页只隐藏不卸载，保留页面修改与结果态 */}
+        {visitedPages.includes('synthesis') ? (
+          <div className={active === 'synthesis' ? '' : 'hidden'} aria-hidden={active !== 'synthesis'}>
+            <SynthesisPage
+              presets={presets}
+              settings={settings}
+              controller={presetController}
+              maxTextLength={maxTextLength}
+            />
+          </div>
         ) : null}
-        {active === 'batch' ? <BatchPage settings={settings} onGoSettings={goSettings} /> : null}
-        {active === 'design' ? (
-          <VoiceDesignPage settings={settings} controller={designController} maxTextLength={maxTextLength} />
+        {visitedPages.includes('batch') ? (
+          <div className={active === 'batch' ? '' : 'hidden'} aria-hidden={active !== 'batch'}>
+            <BatchPage settings={settings} onGoSettings={goSettings} />
+          </div>
         ) : null}
-        {active === 'clone' ? (
-          <VoiceClonePage settings={settings} controller={cloneController} maxTextLength={maxTextLength} />
+        {visitedPages.includes('design') ? (
+          <div className={active === 'design' ? '' : 'hidden'} aria-hidden={active !== 'design'}>
+            <VoiceDesignPage settings={settings} controller={designController} maxTextLength={maxTextLength} />
+          </div>
         ) : null}
-        {active === 'voices' ? <VoiceLibraryPage /> : null}
-        {active === 'history' ? (
-          <OutputsPage
-            cloudRecords={records}
-            cloudLoading={loading}
-            settings={settings}
-            onRemove={remove}
-            onClear={clear}
-            onLoadAudio={loadAudio}
-            onGoSettings={goSettings}
-          />
+        {visitedPages.includes('clone') ? (
+          <div className={active === 'clone' ? '' : 'hidden'} aria-hidden={active !== 'clone'}>
+            <VoiceClonePage settings={settings} controller={cloneController} maxTextLength={maxTextLength} />
+          </div>
         ) : null}
-        {active === 'training' ? <TrainingPage onGoSettings={goSettings} /> : null}
-        {active === 'rvc' ? <VoiceConversionPage onGoSettings={goSettings} /> : null}
-        {active === 'svc' ? <SingingConversionPage onGoSettings={goSettings} /> : null}
-        {active === 'asr' ? <AsrPage /> : null}
-        {active === 'netease-tts' ? (
-          <NeteaseTtsPage onFallback={() => setActive('batch')} />
+        {visitedPages.includes('voices') ? (
+          <div className={active === 'voices' ? '' : 'hidden'} aria-hidden={active !== 'voices'}>
+            <VoiceLibraryPage />
+          </div>
         ) : null}
-        {active === 'netease-asr' ? <NeteaseAsrPage onFallback={() => setActive('asr')} /> : null}
-        {active === 'indextts-tts' ? <IndexttsTtsPage /> : null}
-        {active === 'irodori-tts' ? <IrodoriTtsPage /> : null}
-        {active === 'irodori-training' ? (
-          <IrodoriTrainingPage onGoSynth={() => setActive('irodori-tts')} />
+        {visitedPages.includes('history') ? (
+          <div className={active === 'history' ? '' : 'hidden'} aria-hidden={active !== 'history'}>
+            <OutputsPage
+              cloudRecords={records}
+              cloudLoading={loading}
+              settings={settings}
+              onRemove={remove}
+              onClear={clear}
+              onLoadAudio={loadAudio}
+              onGoSettings={goSettings}
+            />
+          </div>
         ) : null}
-        {active === 'gpt-sovits-v5' ? <Gsv5Page /> : null}
-        {active === 'cosyvoice-tts' ? <CosyvoiceTtsPage /> : null}
+        {visitedPages.includes('training') ? (
+          <div className={active === 'training' ? '' : 'hidden'} aria-hidden={active !== 'training'}>
+            <TrainingPage onGoSettings={goSettings} />
+          </div>
+        ) : null}
+        {visitedPages.includes('rvc') ? (
+          <div className={active === 'rvc' ? '' : 'hidden'} aria-hidden={active !== 'rvc'}>
+            <VoiceConversionPage onGoSettings={goSettings} />
+          </div>
+        ) : null}
+        {visitedPages.includes('svc') ? (
+          <div className={active === 'svc' ? '' : 'hidden'} aria-hidden={active !== 'svc'}>
+            <SingingConversionPage onGoSettings={goSettings} />
+          </div>
+        ) : null}
+        {visitedPages.includes('asr') ? (
+          <div className={active === 'asr' ? '' : 'hidden'} aria-hidden={active !== 'asr'}>
+            <AsrPage />
+          </div>
+        ) : null}
+        {visitedPages.includes('netease-tts') ? (
+          <div className={active === 'netease-tts' ? '' : 'hidden'} aria-hidden={active !== 'netease-tts'}>
+            <NeteaseTtsPage onFallback={() => navigateTo('batch')} />
+          </div>
+        ) : null}
+        {visitedPages.includes('netease-asr') ? (
+          <div className={active === 'netease-asr' ? '' : 'hidden'} aria-hidden={active !== 'netease-asr'}>
+            <NeteaseAsrPage onFallback={() => navigateTo('asr')} />
+          </div>
+        ) : null}
+        {visitedPages.includes('indextts-tts') ? (
+          <div className={active === 'indextts-tts' ? '' : 'hidden'} aria-hidden={active !== 'indextts-tts'}>
+            <IndexttsTtsPage />
+          </div>
+        ) : null}
+        {visitedPages.includes('irodori-tts') ? (
+          <div className={active === 'irodori-tts' ? '' : 'hidden'} aria-hidden={active !== 'irodori-tts'}>
+            <IrodoriTtsPage />
+          </div>
+        ) : null}
+        {visitedPages.includes('irodori-training') ? (
+          <div className={active === 'irodori-training' ? '' : 'hidden'} aria-hidden={active !== 'irodori-training'}>
+            <IrodoriTrainingPage onGoSynth={() => navigateTo('irodori-tts')} />
+          </div>
+        ) : null}
+        {visitedPages.includes('gpt-sovits-v5') ? (
+          <div className={active === 'gpt-sovits-v5' ? '' : 'hidden'} aria-hidden={active !== 'gpt-sovits-v5'}>
+            <Gsv5Page />
+          </div>
+        ) : null}
+        {visitedPages.includes('cosyvoice-tts') ? (
+          <div className={active === 'cosyvoice-tts' ? '' : 'hidden'} aria-hidden={active !== 'cosyvoice-tts'}>
+            <CosyvoiceTtsPage />
+          </div>
+        ) : null}
 
-        {active === 'settings' ? (
-          <SettingsPage
-            settings={settings}
-            update={update}
-            reset={reset}
-            health={health}
-            onKeyChange={() => undefined}
-            focusSection={settingsSection}
-            onFocusHandled={() => setSettingsSection(null)}
-          />
+        {visitedPages.includes('settings') ? (
+          <div className={active === 'settings' ? '' : 'hidden'} aria-hidden={active !== 'settings'}>
+            <SettingsPage
+              settings={settings}
+              update={update}
+              reset={reset}
+              health={health}
+              onKeyChange={() => undefined}
+              focusSection={settingsSection}
+              onFocusHandled={() => setSettingsSection(null)}
+              visible={active === 'settings'}
+            />
+          </div>
         ) : null}
       </AppShell>
 

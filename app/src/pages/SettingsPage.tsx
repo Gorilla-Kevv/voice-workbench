@@ -67,6 +67,8 @@ interface SettingsPageProps {
   focusSection?: string | null;
   /** 锚点消费完毕（避免重复滚动） */
   onFocusHandled?: () => void;
+  /** keep-alive 模式下当前页是否可见，隐藏时暂停后台轮询 */
+  visible?: boolean;
 }
 
 /** :9881 进程内可以单独卸载的能力 */
@@ -79,7 +81,7 @@ const CHILD_CAPABILITY_LABELS: Record<ChildCapabilityId, string> = {
 };
 
 /** 设置页：两套链路的服务地址、密钥、合成偏好与运行环境 */
-export function SettingsPage({ settings, update, reset, health, onKeyChange, focusSection, onFocusHandled }: SettingsPageProps) {
+export function SettingsPage({ settings, update, reset, health, onKeyChange, focusSection, onFocusHandled, visible = true }: SettingsPageProps) {
   const [showKey, setShowKey] = useState(false);
   const [verifying, setVerifying] = useState(false);
   const [verifyResult, setVerifyResult] = useState<{ ok: boolean; message: string } | null>(null);
@@ -351,11 +353,15 @@ export function SettingsPage({ settings, update, reset, health, onKeyChange, foc
   }, []);
 
   useEffect(() => {
+    if (!visible) return;
     refreshRuntimeStates();
-    // 服务也可能被外部终端起停，30 秒复查一次，状态不骗人
+    void probeSovits(readBaseUrl());
+    refreshServiceState();
+    refreshPreload();
+    // 服务也可能被外部终端起停，可见期间 30 秒复查一次，隐藏时暂停避免后台轮询
     const timer = window.setInterval(refreshRuntimeStates, 30_000);
     return () => window.clearInterval(timer);
-  }, [refreshRuntimeStates]);
+  }, [visible, refreshRuntimeStates, probeSovits, refreshServiceState, refreshPreload]);
 
   // ------------------------------------------------------------------
   // 侧栏状态卡锚点：滚到对应区块并短暂高亮
@@ -366,9 +372,9 @@ export function SettingsPage({ settings, update, reset, health, onKeyChange, foc
   focusDoneRef.current = onFocusHandled;
 
   useEffect(() => {
-    if (!focusSection) return;
+    if (!focusSection || !visible) return;
     const elId = `settings-${focusSection}`;
-    // 刚从别的页切过来时 DOM 还没挂上，延迟一拍再滚
+    // 刚从别的页切过来时 DOM 还没挂上或刚取消 hidden，延迟一拍再滚
     const timer = window.setTimeout(() => {
       document.getElementById(elId)?.scrollIntoView({ behavior: 'smooth', block: 'center' });
       setFlashId(elId);
@@ -376,7 +382,7 @@ export function SettingsPage({ settings, update, reset, health, onKeyChange, foc
       focusDoneRef.current?.();
     }, 120);
     return () => window.clearTimeout(timer);
-  }, [focusSection]);
+  }, [focusSection, visible]);
 
   /** 给被锚点命中的区块加一圈临时高亮 */
   const flashRing = (id: string) => (flashId === id ? 'ring-2 ring-violet-500/70 transition-shadow' : '');

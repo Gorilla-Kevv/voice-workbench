@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { AudioLines, Download, Flame, Languages, Loader2, Sparkles } from 'lucide-react';
+import { AudioLines, Check, Download, Flame, Languages, Loader2, Sparkles } from 'lucide-react';
 import { toast } from 'sonner';
 
 import { Button } from '@/components/ui/button';
@@ -10,9 +10,11 @@ import { Slider } from '@/components/ui/slider';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Textarea } from '@/components/ui/textarea';
 import { ErrorAlert } from '@/components/features/ErrorAlert';
+import { ModelLoadPromptDialog } from '@/components/features/ModelLoadPromptDialog';
 import { ResourceBudget } from '@/components/features/ResourceBudget';
 import { ResultStack, type ResultStackEntry } from '@/components/features/ResultStack';
 import { SlimAudioPlayer } from '@/components/features/SlimAudioPlayer';
+import { usePageDraft } from '@/hooks/usePageDraft';
 import { useResultStack } from '@/hooks/useResultStack';
 import { focusBeforeRun } from '@/lib/arbiter';
 import { RequestError } from '@/lib/errors';
@@ -54,24 +56,43 @@ interface CosyvoiceResultItem {
   text: string;
 }
 
+interface CosyvoiceDraft extends Record<string, unknown> {
+  mode: Mode;
+  text: string;
+  promptText: string;
+  instructText: string;
+  language: string;
+  speed: number | null;
+  refSource: RefSource;
+  voiceId: string;
+  refPath: string;
+}
+
+const COSYVOICE_DEFAULT_DRAFT: CosyvoiceDraft = {
+  mode: 'zero_shot',
+  text: '你好，我是 CosyVoice 3，今天想用四川话和你聊两句。',
+  promptText: '',
+  instructText: '用四川话说这句话<|endofprompt|>',
+  language: 'zh',
+  speed: null,
+  refSource: 'voice',
+  voiceId: '',
+  refPath: '',
+};
+
 export function CosyvoiceTtsPage() {
   const [catalog, setCatalog] = useState<CosyvoiceCatalog | null>(null);
   const [health, setHealth] = useState<CosyvoiceHealth | null>(null);
   const [voices, setVoices] = useState<SovitsVoice[]>([]);
 
-  const [mode, setMode] = useState<Mode>('zero_shot');
-  const [text, setText] = useState('你好，我是 CosyVoice 3，今天想用四川话和你聊两句。');
-  const [promptText, setPromptText] = useState('');
-  const [instructText, setInstructText] = useState('用四川话说这句话<|endofprompt|>');
-  const [language, setLanguage] = useState('zh');
-  const [speed, setSpeed] = useState(1.0);
-
-  const [refSource, setRefSource] = useState<RefSource>('voice');
-  const [voiceId, setVoiceId] = useState('');
-  const [refPath, setRefPath] = useState('');
+  const { draft, setField, patch } = usePageDraft<CosyvoiceDraft>('cosyvoice-tts', COSYVOICE_DEFAULT_DRAFT);
+  const { mode, text, promptText, instructText, language, refSource, voiceId, refPath } = draft;
+  const speed = draft.speed ?? catalog?.controls.speed.default ?? 1.0;
 
   const [loading, setLoading] = useState(false);
   const [warming, setWarming] = useState(false);
+  const [loadPromptOpen, setLoadPromptOpen] = useState(false);
+  const [pendingPayload, setPendingPayload] = useState<CosyvoiceSynthPayload | null>(null);
   const [error, setError] = useState<RequestError | null>(null);
   const results = useResultStack<CosyvoiceResultItem>({
     storageKey: 'cosyvoice-results',
@@ -83,6 +104,16 @@ export function CosyvoiceTtsPage() {
     if (next) setHealth(next);
   }, []);
 
+  const refreshVoices = useCallback(async () => {
+    const voiceResult = await voiceApi.listVoices().catch(() => null);
+    if (!voiceResult) return;
+    const list = voiceResult.voices ?? [];
+    setVoices(list);
+    if (list.length > 0) {
+      setField('voiceId', (prev) => prev || list[0].id);
+    }
+  }, [setField]);
+
   useEffect(() => {
     let cancelled = false;
     void (async () => {
@@ -92,31 +123,62 @@ export function CosyvoiceTtsPage() {
         voiceApi.listVoices().catch(() => null),
       ]);
       if (cancelled) return;
-      if (catalogResult) {
-        setCatalog(catalogResult);
-        setSpeed(catalogResult.controls.speed.default);
-      }
+      if (catalogResult) setCatalog(catalogResult);
       if (healthResult) setHealth(healthResult);
       if (voiceResult) {
         const list = voiceResult.voices ?? [];
         setVoices(list);
-        if (list.length > 0) setVoiceId(list[0].id);
+        if (list.length > 0) {
+          setField('voiceId', (prev) => prev || list[0].id);
+        }
       }
     })();
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [setField]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onActivated = (event: Event) => {
+      const detail = (event as CustomEvent<string>).detail;
+      if (detail !== 'cosyvoice-tts') return;
+      void refreshHealth();
+      void refreshVoices();
+    };
+    const onServiceChanged = () => {
+      void refreshHealth();
+    };
+    window.addEventListener('page-activated', onActivated);
+    window.addEventListener('service-enabled-changed', onServiceChanged);
+    return () => {
+      window.removeEventListener('page-activated', onActivated);
+      window.removeEventListener('service-enabled-changed', onServiceChanged);
+    };
+  }, [refreshHealth, refreshVoices]);
 
   const selectedVoice = useMemo(
     () => voices.find((voice) => voice.id === voiceId) ?? null,
     [voices, voiceId],
   );
 
-  // 选音色时把它自带的转写带进 prompt_text；用户仍可手改
+  // 仅在切换音色或 promptText 为空时自动带入，避免覆盖用户手工修改的草稿
+  const handleVoiceChange = useCallback(
+    (nextVoiceId: string) => {
+      const nextVoice = voices.find((voice) => voice.id === nextVoiceId) ?? null;
+      patch({
+        voiceId: nextVoiceId,
+        ...(nextVoice?.prompt_text ? { promptText: nextVoice.prompt_text } : {}),
+      });
+    },
+    [voices, patch],
+  );
+
   useEffect(() => {
-    if (selectedVoice?.prompt_text) setPromptText(selectedVoice.prompt_text);
-  }, [selectedVoice]);
+    if (!promptText && selectedVoice?.prompt_text) {
+      setField('promptText', selectedVoice.prompt_text);
+    }
+  }, [promptText, selectedVoice, setField]);
 
   const speedRange = catalog?.controls.speed ?? { min: 0.5, max: 2.0, default: 1.0 };
   const modeMeta = catalog?.modes.find((item) => item.id === mode) ?? null;
@@ -149,6 +211,32 @@ export function CosyvoiceTtsPage() {
       await refreshHealth();
     } catch (cause) {
       toast.error(cause instanceof Error ? cause.message : String(cause));
+    }
+  };
+
+  const executeSubmit = async (payload: CosyvoiceSynthPayload) => {
+    setLoading(true);
+    const startedAt = Date.now();
+    try {
+      await focusBeforeRun('cosyvoice-tts', 3600);
+      const next = await cosyvoiceApi.synthesize(payload);
+      results.push({
+        result: next,
+        audioUrl: base64ToUrl(next.audio_base64),
+        text: payload.text,
+      });
+      toast.success('合成完成', {
+        description: `${next.duration_sec.toFixed(2)}s · RTF ${next.rtf ?? '—'} · 总耗时 ${((Date.now() - startedAt) / 1000).toFixed(1)}s`,
+      });
+      await refreshHealth();
+    } catch (cause) {
+      setError(cause instanceof RequestError ? cause : new RequestError(0, {
+        code: 'SYNTH_FAILED',
+        message: cause instanceof Error ? cause.message : String(cause),
+        retryable: true,
+      }));
+    } finally {
+      setLoading(false);
     }
   };
 
@@ -185,34 +273,23 @@ export function CosyvoiceTtsPage() {
       ...(mode === 'cross_lingual' ? { language } : {}),
     };
 
-    setLoading(true);
-    const startedAt = Date.now();
-    try {
-      await focusBeforeRun('cosyvoice-tts', 3600);
-      const next = await cosyvoiceApi.synthesize(payload);
-      results.push({
-        result: next,
-        audioUrl: base64ToUrl(next.audio_base64),
-        text: payload.text,
+    if (!loaded) {
+      setPendingPayload(payload);
+      toast.warning('CosyVoice3 尚未载入显存', {
+        description: '请先加载模型，或在弹窗中确认自动加载并合成。',
       });
-      toast.success('合成完成', {
-        description: `${next.duration_sec.toFixed(2)}s · RTF ${next.rtf ?? '—'} · 总耗时 ${((Date.now() - startedAt) / 1000).toFixed(1)}s`,
-      });
-      await refreshHealth();
-    } catch (cause) {
-      setError(cause instanceof RequestError ? cause : new RequestError(0, {
-        code: 'SYNTH_FAILED',
-        message: cause instanceof Error ? cause.message : String(cause),
-        retryable: true,
-      }));
-    } finally {
-      setLoading(false);
+      setLoadPromptOpen(true);
+      return;
     }
+
+    await executeSubmit(payload);
   };
 
   const insertDialect = (label: string) => {
-    setInstructText(`用${label}说这句话<|endofprompt|>`);
-    if (mode !== 'instruct2') setMode('instruct2');
+    patch({
+      instructText: `用${label}说这句话<|endofprompt|>`,
+      ...(mode !== 'instruct2' ? { mode: 'instruct2' as Mode } : {}),
+    });
   };
 
   const ready = health?.weights.ready === true;
@@ -274,12 +351,36 @@ export function CosyvoiceTtsPage() {
             <span className="text-muted-foreground">
               空闲 {gb(health?.vram?.free_mb)} / 准入 {gb(health?.configuration.required_vram_mb)}
             </span>
-            <Button size="sm" variant="secondary" className="h-7" disabled={warming || !ready} onClick={() => void warmup()}>
-              {warming ? <Loader2 className="size-3.5 animate-spin" /> : <Flame className="size-3.5" />}
-              加载模型
+            <Button
+              size="sm"
+              variant="outline"
+              className={cn(
+                'h-7 text-xs',
+                loaded && 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 opacity-100 dark:text-emerald-300',
+              )}
+              disabled={warming || !ready || loaded}
+              onClick={() => void warmup()}
+            >
+              {warming ? (
+                <Loader2 className="size-3.5 animate-spin" />
+              ) : loaded ? (
+                <Check className="size-3.5" />
+              ) : (
+                <Flame className="size-3.5" />
+              )}
+              {warming ? '载入中…' : loaded ? '已加载' : '载入显存'}
             </Button>
-            <Button size="sm" variant="ghost" className="h-7" disabled={!loaded} onClick={() => void unload()}>
-              释放模型
+            <Button
+              size="sm"
+              variant="outline"
+              className={cn(
+                'h-7 text-xs',
+                loaded && !warming && 'border-amber-500/50 text-amber-700 hover:bg-amber-500/10 dark:text-amber-300',
+              )}
+              disabled={!loaded || warming}
+              onClick={() => void unload()}
+            >
+              释放显存
             </Button>
           </div>
         </CardHeader>
@@ -298,7 +399,7 @@ export function CosyvoiceTtsPage() {
             <CardTitle className="text-sm">参考音频</CardTitle>
           </CardHeader>
           <CardContent className="space-y-3">
-            <Tabs value={refSource} onValueChange={(value) => setRefSource(value as RefSource)}>
+            <Tabs value={refSource} onValueChange={(value) => setField('refSource', value as RefSource)}>
               <TabsList className="grid w-full grid-cols-2">
                 <TabsTrigger value="voice">音色库</TabsTrigger>
                 <TabsTrigger value="path">本机路径</TabsTrigger>
@@ -307,7 +408,7 @@ export function CosyvoiceTtsPage() {
             {refSource === 'voice' ? (
               <div className="space-y-1.5">
                 <Label htmlFor="cosyvoice-voice">音色</Label>
-                <Select value={voiceId} onValueChange={setVoiceId}>
+                <Select value={voiceId} onValueChange={handleVoiceChange}>
                   <SelectTrigger id="cosyvoice-voice" className="h-9">
                     <SelectValue placeholder={voices.length ? '选择音色' : '音色库为空'} />
                   </SelectTrigger>
@@ -331,7 +432,7 @@ export function CosyvoiceTtsPage() {
                   className="h-9 w-full rounded-md border bg-background px-3 text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring"
                   placeholder="例如 voicelib/voices/xxx.wav"
                   value={refPath}
-                  onChange={(event) => setRefPath(event.target.value)}
+                  onChange={(event) => setField('refPath', event.target.value)}
                 />
                 <p className="text-[11px] text-muted-foreground">参考音 1~30 秒，官方建议 3~10 秒。</p>
               </div>
@@ -344,7 +445,7 @@ export function CosyvoiceTtsPage() {
                   className="min-h-[72px]"
                   placeholder="参考音频里说的每一个字；零样本克隆与 instruct 模式必填"
                   value={promptText}
-                  onChange={(event) => setPromptText(event.target.value)}
+                  onChange={(event) => setField('promptText', event.target.value)}
                 />
               </div>
             ) : null}
@@ -356,7 +457,7 @@ export function CosyvoiceTtsPage() {
             <CardTitle className="text-sm">模式与控制</CardTitle>
           </CardHeader>
           <CardContent className="space-y-3">
-            <Tabs value={mode} onValueChange={(value) => setMode(value as Mode)}>
+            <Tabs value={mode} onValueChange={(value) => setField('mode', value as Mode)}>
               <TabsList className="grid w-full grid-cols-3">
                 {(catalog?.modes ?? [
                   { id: 'zero_shot', label: '零样本克隆' },
@@ -372,7 +473,7 @@ export function CosyvoiceTtsPage() {
             {mode === 'cross_lingual' ? (
               <div className="space-y-1.5">
                 <Label htmlFor="cosyvoice-lang">目标语言</Label>
-                <Select value={language} onValueChange={setLanguage}>
+                <Select value={language} onValueChange={(value) => setField('language', value)}>
                   <SelectTrigger id="cosyvoice-lang" className="h-9"><SelectValue /></SelectTrigger>
                   <SelectContent>
                     {(catalog?.languages ?? [{ code: 'zh', label: '中文' }]).map((item) => (
@@ -391,7 +492,7 @@ export function CosyvoiceTtsPage() {
                   className="min-h-[64px]"
                   placeholder="用四川话说这句话<|endofprompt|>"
                   value={instructText}
-                  onChange={(event) => setInstructText(event.target.value)}
+                  onChange={(event) => setField('instructText', event.target.value)}
                 />
                 <div className="flex flex-wrap gap-1.5">
                   {(catalog?.dialects.items ?? []).map((item) => (
@@ -411,7 +512,7 @@ export function CosyvoiceTtsPage() {
                       key={example}
                       type="button"
                       className="rounded-full border px-2 py-0.5 text-[11px] text-muted-foreground hover:border-primary/50 hover:text-foreground"
-                      onClick={() => setInstructText(example)}
+                      onClick={() => setField('instructText', example)}
                     >
                       {example.replace('<|endofprompt|>', '')}
                     </button>
@@ -430,7 +531,7 @@ export function CosyvoiceTtsPage() {
                 min={speedRange.min}
                 max={speedRange.max}
                 step={0.05}
-                onValueChange={([value]) => setSpeed(value)}
+                onValueChange={([value]) => setField('speed', value)}
               />
             </div>
           </CardContent>
@@ -446,7 +547,7 @@ export function CosyvoiceTtsPage() {
             className="min-h-[120px]"
             value={text}
             maxLength={catalog?.limits.max_text_length ?? 3000}
-            onChange={(event) => setText(event.target.value)}
+            onChange={(event) => setField('text', event.target.value)}
             placeholder="输入要合成的文本；方言/情感优先用带情绪的参考音，其次用 instruct，最后才是台词插标签"
           />
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -455,12 +556,26 @@ export function CosyvoiceTtsPage() {
             </p>
             <Button disabled={loading || !ready} onClick={() => void submit()}>
               {loading ? <Loader2 className="size-4 animate-spin" /> : <Sparkles className="size-4" />}
-              {loading ? '合成中…' : '开始合成'}
+              {loading ? '合成中…' : !loaded ? '开始合成（未载入显存）' : '开始合成'}
             </Button>
           </div>
           <ErrorAlert error={error} onDismiss={() => setError(null)} onRetry={() => void submit()} />
         </CardContent>
       </Card>
+
+      <ModelLoadPromptDialog
+        open={loadPromptOpen}
+        onOpenChange={setLoadPromptOpen}
+        modelName="CosyVoice3"
+        requiredVramMb={health?.configuration.required_vram_mb ?? 4096}
+        busy={warming}
+        onWarmupOnly={() => void warmup()}
+        onLoadAndSynth={() => {
+          if (!pendingPayload) return;
+          toast.info('正在自动加载 CosyVoice3 并开始合成，首次加载需数十秒…');
+          void executeSubmit(pendingPayload);
+        }}
+      />
 
       <Card>
         <CardHeader className="pb-3">

@@ -154,8 +154,6 @@ interface FocusHold {
   timer: NodeJS.Timeout | null;
 }
 
-const HEARTBEAT_MS = 15_000;
-
 class ResourceArbiter {
   private hold: FocusHold | null = null;
   private generation = 0;
@@ -168,8 +166,8 @@ class ResourceArbiter {
   }
 
   /**
-   * 把资源集中给某个引擎：卸载**另一端**服务上的全部模型，
-   * 并在持有期内周期性复检（防止对面又被别的请求拉起来）。
+   * 把资源集中给某个引擎：立即卸载**另一端**服务上的全部模型。
+   * 持有期内不再后台轮询卸载其它服务，避免用户在另一页手动加载模型时被静默踢出显存。
    */
   focus(engine: FocusEngine, holdSeconds = 600): Promise<FocusReport> {
     return this.enqueue(async () => {
@@ -247,20 +245,10 @@ class ResourceArbiter {
     if (holdSeconds <= 0) return;
     const myGen = this.generation;
     const until = Date.now() + holdSeconds * 1000;
-    // 心跳：持有期内反复确认另一端没被重新拉起来；代际变化立即停手，避免反杀新目标
-    const timer = setInterval(() => {
-      if (myGen !== this.generation || Date.now() > until) {
-        if (myGen === this.generation) this.disarm();
-        return;
-      }
-      const others = ALL_SERVICES.filter((s) => s !== service);
-      void (async () => {
-        for (const other of others) {
-          if (myGen !== this.generation) return;
-          await releaseService(other).catch(() => undefined);
-        }
-      })();
-    }, HEARTBEAT_MS);
+    // 仅记录持有期并在到期时自动清理；不在后台反复发 /v1/unload 踢掉用户新加载的模型
+    const timer = setTimeout(() => {
+      if (myGen === this.generation) this.disarm();
+    }, holdSeconds * 1000);
     timer.unref?.();
     this.hold = { engine, service, until, timer };
   }
@@ -268,7 +256,7 @@ class ResourceArbiter {
   private disarm(): void {
     this.generation += 1;
     if (!this.hold) return;
-    if (this.hold.timer) clearInterval(this.hold.timer);
+    if (this.hold.timer) clearTimeout(this.hold.timer);
     this.hold = null;
   }
 

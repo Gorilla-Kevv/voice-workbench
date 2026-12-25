@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AlertTriangle, AudioLines, Download, Eraser, Flame, Loader2, Mic2, Plus, RefreshCw, Sparkles, Trash2, Waves } from 'lucide-react';
+import { AlertTriangle, AudioLines, Check, Download, Eraser, Flame, Loader2, Mic2, Plus, RefreshCw, Sparkles, Trash2, Waves } from 'lucide-react';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
@@ -11,7 +11,9 @@ import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Textarea } from '@/components/ui/textarea';
 import { TermTip } from '@/components/features/TermTip';
 import { SlimAudioPlayer } from '@/components/features/SlimAudioPlayer';
+import { ModelLoadPromptDialog } from '@/components/features/ModelLoadPromptDialog';
 import { ResultStack, type ResultStackEntry } from '@/components/features/ResultStack';
+import { usePageDraft } from '@/hooks/usePageDraft';
 import { useResultStack } from '@/hooks/useResultStack';
 import { RequestError } from '@/lib/errors';
 import { indexttsApi } from '@/lib/indextts';
@@ -62,30 +64,63 @@ const ZERO_VEC = [0, 0, 0, 0, 0, 0, 0, 0];
  * 与网易页的差异化价值是**精细可控**：情感向量（8 维）、情感参考音频、
  * 语速倍率（官方「时长系数」）。语种只有 5 种，跨语种弱于网易 —— 定位是补充，不是替代。
  */
+interface IndexttsDraft extends Record<string, unknown> {
+  text: string;
+  lang: string;
+  durationFactor: number;
+  emoMode: EmoMode;
+  emoVector: number[];
+  emoAlpha: number;
+  synthMode: SynthMode;
+  segments: SegmentDraft[];
+  gapMs: number;
+  refSource: RefSource;
+  voiceId: string;
+}
+
+const INDEXTTS_DEFAULT_DRAFT: IndexttsDraft = {
+  text: '这是 IndexTTS 的本地零样本合成：三秒参考音频，支持情感向量与语速控制。',
+  lang: 'ZH',
+  durationFactor: 1.0,
+  emoMode: 'follow',
+  emoVector: ZERO_VEC,
+  emoAlpha: 0.65,
+  synthMode: 'single',
+  segments: [{ text: '', emotion: -1, alpha: 0.65 }],
+  gapMs: 120,
+  refSource: 'upload',
+  voiceId: '',
+};
+
 export function IndexttsTtsPage() {
   const [catalog, setCatalog] = useState<IndexttsCatalog | null>(null);
   const [engine, setEngine] = useState<IndexttsEngineStatus | null>(null);
-  const [text, setText] = useState('这是 IndexTTS 的本地零样本合成：三秒参考音频，支持情感向量与语速控制。');
-  const [lang, setLang] = useState('ZH');
-  const [durationFactor, setDurationFactor] = useState(1.0);
-  const [emoMode, setEmoMode] = useState<EmoMode>('follow');
-  const [emoVector, setEmoVector] = useState<number[]>(ZERO_VEC);
+
+  const { draft, setField } = usePageDraft<IndexttsDraft>('indextts-tts', INDEXTTS_DEFAULT_DRAFT);
+  const { text, lang, durationFactor, emoMode, emoVector, emoAlpha, synthMode, segments, gapMs, refSource, voiceId } = draft;
+  const setText = useCallback((v: string) => setField('text', v), [setField]);
+  const setLang = useCallback((v: string) => setField('lang', v), [setField]);
+  const setDurationFactor = useCallback((v: number) => setField('durationFactor', v), [setField]);
+  const setEmoMode = useCallback((v: EmoMode) => setField('emoMode', v), [setField]);
+  const setEmoVector = useCallback((v: number[] | ((prev: number[]) => number[])) => setField('emoVector', v), [setField]);
+  const setEmoAlpha = useCallback((v: number) => setField('emoAlpha', v), [setField]);
+  const setSynthMode = useCallback((v: SynthMode) => setField('synthMode', v), [setField]);
+  const setSegments = useCallback((v: SegmentDraft[] | ((prev: SegmentDraft[]) => SegmentDraft[])) => setField('segments', v), [setField]);
+  const setGapMs = useCallback((v: number) => setField('gapMs', v), [setField]);
+  const setRefSource = useCallback((v: RefSource) => setField('refSource', v), [setField]);
+  const setVoiceId = useCallback((v: string) => setField('voiceId', v), [setField]);
+
   const [emoFile, setEmoFile] = useState<File | null>(null);
-  const [emoAlpha, setEmoAlpha] = useState(0.65);
-  // 分段情感：每段独立 preset + 强度；参考音频/语言/语速仍共用
-  const [synthMode, setSynthMode] = useState<SynthMode>('single');
-  const [segments, setSegments] = useState<SegmentDraft[]>([{ text: '', emotion: -1, alpha: 0.65 }]);
-  const [gapMs, setGapMs] = useState(120);
-  const [refSource, setRefSource] = useState<RefSource>('upload');
   const [file, setFile] = useState<File | null>(null);
   const [voices, setVoices] = useState<SovitsVoice[]>([]);
   const [voicesLoading, setVoicesLoading] = useState(false);
   const [voicesFailed, setVoicesFailed] = useState(false);
-  const [voiceId, setVoiceId] = useState<string>('');
   const [loading, setLoading] = useState(false);
   const [elapsed, setElapsed] = useState(0);
   const [error, setError] = useState<RequestError | null>(null);
   const [warming, setWarming] = useState(false);
+  const [loadPromptOpen, setLoadPromptOpen] = useState(false);
+  const [pendingSynthMode, setPendingSynthMode] = useState<SynthMode>('single');
 
   const results = useResultStack<TtsResultItem>({
     limit: 12,
@@ -206,6 +241,22 @@ export function IndexttsTtsPage() {
     indexttsApi.pipeline().then(setEngine).catch(() => undefined);
   }, []);
 
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onActivated = (event: Event) => {
+      if ((event as CustomEvent<string>).detail !== 'indextts-tts') return;
+      refreshEngine();
+      loadVoices();
+    };
+    const onServiceChanged = () => refreshEngine();
+    window.addEventListener('page-activated', onActivated);
+    window.addEventListener('service-enabled-changed', onServiceChanged);
+    return () => {
+      window.removeEventListener('page-activated', onActivated);
+      window.removeEventListener('service-enabled-changed', onServiceChanged);
+    };
+  }, [refreshEngine, loadVoices]);
+
   const handleWarmup = () => {
     setWarming(true);
     setError(null);
@@ -265,21 +316,7 @@ export function IndexttsTtsPage() {
     return null;
   }, [refSource, file, selectedVoice]);
 
-  const handleSynthesize = () => {
-    if (!text.trim()) return;
-    if (refSource === 'upload' && !file) {
-      toast.error('请先上传参考音频');
-      return;
-    }
-    if (refSource === 'voice' && !selectedVoice) {
-      toast.error('请先从音色库选择一条音色');
-      return;
-    }
-    if (emoMode === 'audio' && !emoFile) {
-      toast.error('情感参考音频还没选');
-      return;
-    }
-
+  const executeSynthesize = () => {
     const run = async () => {
       setLoading(true);
       setElapsed(0);
@@ -329,14 +366,8 @@ export function IndexttsTtsPage() {
     void run();
   };
 
-  const handleSynthesizeSegments = () => {
-    const filled = segments
-      .map((item) => ({ ...item, text: item.text.trim() }))
-      .filter((item) => item.text);
-    if (filled.length === 0) {
-      toast.error('至少填写一段文本');
-      return;
-    }
+  const handleSynthesize = () => {
+    if (!text.trim()) return;
     if (refSource === 'upload' && !file) {
       toast.error('请先上传参考音频');
       return;
@@ -345,6 +376,26 @@ export function IndexttsTtsPage() {
       toast.error('请先从音色库选择一条音色');
       return;
     }
+    if (emoMode === 'audio' && !emoFile) {
+      toast.error('情感参考音频还没选');
+      return;
+    }
+    if (!engine?.loaded) {
+      setPendingSynthMode('single');
+      toast.warning('IndexTTS-2.5 尚未载入显存', {
+        description: '请先预热模型，或在弹窗中确认自动加载并合成。',
+      });
+      setLoadPromptOpen(true);
+      return;
+    }
+    executeSynthesize();
+  };
+
+  const executeSynthesizeSegments = () => {
+    const filled = segments
+      .map((item) => ({ ...item, text: item.text.trim() }))
+      .filter((item) => item.text);
+    if (filled.length === 0) return;
 
     const run = async () => {
       setLoading(true);
@@ -398,6 +449,33 @@ export function IndexttsTtsPage() {
       }
     };
     void run();
+  };
+
+  const handleSynthesizeSegments = () => {
+    const filled = segments
+      .map((item) => ({ ...item, text: item.text.trim() }))
+      .filter((item) => item.text);
+    if (filled.length === 0) {
+      toast.error('至少填写一段文本');
+      return;
+    }
+    if (refSource === 'upload' && !file) {
+      toast.error('请先上传参考音频');
+      return;
+    }
+    if (refSource === 'voice' && !selectedVoice) {
+      toast.error('请先从音色库选择一条音色');
+      return;
+    }
+    if (!engine?.loaded) {
+      setPendingSynthMode('segments');
+      toast.warning('IndexTTS-2.5 尚未载入显存', {
+        description: '请先预热模型，或在弹窗中确认自动加载并合成。',
+      });
+      setLoadPromptOpen(true);
+      return;
+    }
+    executeSynthesizeSegments();
   };
 
   const ttsEntries: ResultStackEntry[] = results.entries.map((entry) => ({
@@ -489,13 +567,37 @@ export function IndexttsTtsPage() {
                 ) : null}
                 <span className="text-xs text-muted-foreground">首次加载约 4 分钟（含辅助模型探测）</span>
                 <div className="ml-auto flex gap-2">
-                  <Button size="sm" variant="outline" onClick={handleWarmup} disabled={warming || loading || engine.loaded}>
-                    {warming ? <Loader2 className="mr-1.5 size-3.5 animate-spin" /> : <RefreshCw className="mr-1.5 size-3.5" />}
-                    {engine.loaded ? '已预热' : '预热'}
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    className={cn(
+                      'h-7 text-xs',
+                      engine.loaded && 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 opacity-100 dark:text-emerald-300',
+                    )}
+                    onClick={handleWarmup}
+                    disabled={warming || loading || engine.loaded}
+                  >
+                    {warming ? (
+                      <Loader2 className="mr-1.5 size-3.5 animate-spin" />
+                    ) : engine.loaded ? (
+                      <Check className="mr-1.5 size-3.5" />
+                    ) : (
+                      <Flame className="mr-1.5 size-3.5" />
+                    )}
+                    {warming ? '载入中…' : engine.loaded ? '已加载' : '载入显存'}
                   </Button>
-                  <Button size="sm" variant="outline" onClick={handleUnload} disabled={!engine.loaded || loading}>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    className={cn(
+                      'h-7 text-xs',
+                      engine.loaded && !loading && !warming && 'border-amber-500/50 text-amber-700 hover:bg-amber-500/10 dark:text-amber-300',
+                    )}
+                    onClick={handleUnload}
+                    disabled={!engine.loaded || loading || warming}
+                  >
                     <Eraser className="mr-1.5 size-3.5" />
-                    卸载
+                    释放显存
                   </Button>
                 </div>
               </div>
@@ -863,8 +965,10 @@ export function IndexttsTtsPage() {
                   ? `正在分段合成（已等待 ${elapsed} 秒）…`
                   : `正在合成（已等待 ${elapsed} 秒）…`
                 : synthMode === 'segments'
-                  ? `开始分段合成（${segments.filter((segment) => segment.text.trim()).length} 段）`
-                  : '开始合成'}
+                  ? `开始分段合成（${segments.filter((segment) => segment.text.trim()).length} 段${!engine?.loaded ? ' · 未载入显存' : ''}）`
+                  : !engine?.loaded
+                    ? '开始合成（未载入显存）'
+                    : '开始合成'}
             </Button>
             {loading && elapsed > 60 ? (
               <p className="text-center text-xs text-muted-foreground">
@@ -909,6 +1013,19 @@ export function IndexttsTtsPage() {
           </CardContent>
         </Card>
       </div>
+      <ModelLoadPromptDialog
+        open={loadPromptOpen}
+        onOpenChange={setLoadPromptOpen}
+        modelName="IndexTTS-2.5"
+        requiredVramMb={5500}
+        busy={warming}
+        onWarmupOnly={handleWarmup}
+        onLoadAndSynth={() => {
+          toast.info('正在自动加载 IndexTTS-2.5 并开始合成，首次加载可能需数分钟…');
+          if (pendingSynthMode === 'segments') executeSynthesizeSegments();
+          else executeSynthesize();
+        }}
+      />
     </div>
   );
 }

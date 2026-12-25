@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useRef, useState } from 'react';
+import { useCallback, useMemo, useRef } from 'react';
 import { AudioLines, Info, Languages, Loader2, Music, Sparkles, TriangleAlert, Wand2 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
@@ -28,12 +28,36 @@ interface SynthesisPageProps {
  * 预置音色 + 风格标签 + 音频标签 + 唱歌模式，均为 MiMo 独有的提示词能力；
  * 本地 GPT-SoVITS 合成已迁至「批量合成」页（BatchPage.tsx），两套模型彼此独立。
  */
+import { usePageDraft } from '@/hooks/usePageDraft';
+
+interface SynthesisDraft extends Record<string, unknown> {
+  voiceId: string;
+  styles: string[];
+  singing: boolean;
+  instruction: string;
+  body: string;
+}
+
 export function SynthesisPage({ presets, settings, controller, maxTextLength }: SynthesisPageProps) {
-  const [voiceId, setVoiceId] = useState(presets[0]?.id ?? 'mimo_default');
-  const [styles, setStyles] = useState<string[]>([]);
-  const [singing, setSinging] = useState(false);
-  const [instruction, setInstruction] = useState('');
-  const [body, setBody] = useState('你好，欢迎使用 MiMo 语音合成服务。这里可以把任意文字变成自然流畅的语音。');
+  const { draft, setField } = usePageDraft<SynthesisDraft>('mimo-synthesis', {
+    voiceId: presets[0]?.id ?? 'mimo_default',
+    styles: [],
+    singing: false,
+    instruction: '',
+    body: '你好，欢迎使用 MiMo 语音合成服务。这里可以把任意文字变成自然流畅的语音。',
+  });
+  const { voiceId, styles, singing, instruction, body } = draft;
+  const setVoiceId = (value: string) => setField('voiceId', value);
+  const setStyles = useCallback(
+    (updater: string[] | ((prev: string[]) => string[])) => setField('styles', updater),
+    [setField],
+  );
+  const setSinging = (value: boolean) => setField('singing', value);
+  const setInstruction = (value: string) => setField('instruction', value);
+  const setBody = useCallback(
+    (updater: string | ((prev: string) => string)) => setField('body', updater),
+    [setField],
+  );
   const textareaRef = useRef<HTMLTextAreaElement>(null);
 
   const prefix = useMemo(() => {
@@ -75,11 +99,11 @@ export function SynthesisPage({ presets, settings, controller, maxTextLength }: 
       const cursor = start + snippet.length;
       textarea.setSelectionRange(cursor, cursor);
     });
-  }, [body]);
+  }, [body, setBody]);
 
   const toggleStyle = useCallback((tag: string) => {
     setStyles((prev) => (prev.includes(tag) ? prev.filter((item) => item !== tag) : [...prev, tag]));
-  }, []);
+  }, [setStyles]);
 
   /** 方言之间互斥：选中新方言时移除其它方言，保留情绪与语调类风格标签 */
   const toggleDialect = useCallback((tag: string) => {
@@ -88,7 +112,7 @@ export function SynthesisPage({ presets, settings, controller, maxTextLength }: 
       const dialectTags = DIALECT_PRESETS.map((item) => item.tag);
       return [...prev.filter((item) => !dialectTags.includes(item)), tag];
     });
-  }, []);
+  }, [setStyles]);
 
   const handleSubmit = () => {
     if (!finalText.trim()) return;

@@ -25,6 +25,8 @@ export interface Gsv5Health {
   engine: {
     loaded: boolean;
     variant: Gsv5Variant | null;
+    loading?: boolean;
+    loading_variant?: Gsv5Variant | null;
     required_vram_mb: number | null;
     vram_free_mb: number | null;
   };
