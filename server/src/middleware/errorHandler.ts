@@ -28,6 +28,15 @@ export function notFoundHandler(req: Request, res: Response): void {
 
 /** 统一异常出口：把任何异常转换为结构化 JSON */
 export function errorHandler(error: unknown, req: Request, res: Response, _next: NextFunction): void {
+  if (res.headersSent) {
+    logger.warn('响应头已发送后发生异常，终止连接', {
+      path: req.path,
+      message: error instanceof Error ? error.message : String(error),
+    });
+    if (!res.destroyed) res.destroy();
+    return;
+  }
+
   if (error instanceof AppError) {
     if (error.status >= 500) {
       logger.warn('业务异常', { path: req.path, code: error.code, status: error.status, message: error.message });

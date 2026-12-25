@@ -123,8 +123,74 @@ export function resolveApiKey(userKey?: string): string {
   return key;
 }
 
-export function resolveBaseUrl(userBaseUrl?: string): string {
-  return (userBaseUrl?.trim() || config.mimoBaseUrl).replace(/\/+$/, '');
+function isPrivateOrLocalIpv4(host: string): boolean {
+  const parts = host.split('.');
+  if (parts.length !== 4 || parts.some((p) => !/^\d{1,3}$/.test(p))) return false;
+  const nums = parts.map(Number);
+  if (nums.some((n) => n < 0 || n > 255)) return false;
+  const [a, b] = nums;
+  if (a === 0 || a === 10 || a === 127) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true;
+  return false;
+}
+
+function assertSafeCustomBaseUrl(rawUrl: string): string {
+  const normalized = rawUrl.trim().replace(/\/+$/, '');
+  if (normalized === config.mimoBaseUrl) return normalized;
+  let parsed: URL;
+  try {
+    parsed = new URL(normalized);
+  } catch {
+    throw new AppError(400, 'INVALID_BASE_URL', '自定义接口地址不是合法的 URL', {
+      hint: '请填写完整的 HTTPS 地址，例如 https://api.xiaomimimo.com/v1。',
+    });
+  }
+  if (parsed.protocol !== 'https:') {
+    throw new AppError(400, 'INVALID_BASE_URL', '自定义接口地址仅支持 HTTPS 协议', {
+      hint: '请改用 https:// 开头的接口地址，或留空使用默认官方地址。',
+    });
+  }
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (
+    !host ||
+    host === 'localhost' ||
+    host === '0.0.0.0' ||
+    host === '::' ||
+    host === '::1' ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal') ||
+    isPrivateOrLocalIpv4(host) ||
+    host.startsWith('fe80:') ||
+    host.startsWith('fc') ||
+    host.startsWith('fd') ||
+    host.startsWith('::ffff:')
+  ) {
+    throw new AppError(400, 'INVALID_BASE_URL', '不允许将自定义接口地址指向本地或内网地址', {
+      hint: '请使用公网 HTTPS 接口地址，或留空使用默认官方地址。',
+    });
+  }
+  return normalized;
+}
+
+export function resolveBaseUrl(userBaseUrl?: string, options?: { usingServerKey?: boolean }): string {
+  const raw = userBaseUrl?.trim();
+  if (!raw) return config.mimoBaseUrl;
+  const candidate = raw.replace(/\/+$/, '');
+  if (candidate !== config.mimoBaseUrl) {
+    if (options?.usingServerKey) {
+      throw new AppError(
+        400,
+        'CUSTOM_BASE_URL_FORBIDDEN',
+        '使用服务端托管的 API Key 时禁止自定义接口地址',
+        { hint: '请填写你自己的 API Key，或清空自定义接口地址后再试。' },
+      );
+    }
+    return assertSafeCustomBaseUrl(candidate);
+  }
+  return config.mimoBaseUrl;
 }
 
 /** 规范化合成文本：补全音频标签所需的括号并校验长度 */
@@ -318,8 +384,9 @@ export async function synthesize(
   const rawText = normalizeText(params.text);
   validateModeParams(params);
 
+  const usingServerKey = !params.apiKey?.trim();
   const apiKey = resolveApiKey(params.apiKey);
-  const baseUrl = resolveBaseUrl(params.baseUrl);
+  const baseUrl = resolveBaseUrl(params.baseUrl, { usingServerKey });
 
   // 保持音频标签 (风格) / (唱歌) 仅作用于首段，避免重复触发
   const chunks =
@@ -391,8 +458,12 @@ function wrapWav(pcm: Buffer): Buffer {
 }
 
 /** 校验 API Key 是否可用：发送一次极短文本的最小合成请求 */
-export async function verifyApiKey(apiKey: string, baseUrl?: string): Promise<{ ok: boolean; message: string }> {
-  const url = resolveBaseUrl(baseUrl);
+export async function verifyApiKey(
+  apiKey: string,
+  baseUrl?: string,
+  options?: { usingServerKey?: boolean },
+): Promise<{ ok: boolean; message: string }> {
+  const url = resolveBaseUrl(baseUrl, options);
   try {
     await postJson<MimoChatResponse>({
       url: `${url}/chat/completions`,

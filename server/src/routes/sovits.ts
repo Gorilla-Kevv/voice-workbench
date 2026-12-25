@@ -13,12 +13,12 @@
  * 无缓冲的流式响应）时，`http.request` + `pipe` 是最不需要操心的方案。
  */
 
-import http from 'node:http';
 import type { Request, Response } from 'express';
 import express, { Router } from 'express';
 
 import { config } from '../config/index.js';
 import { logger } from '../lib/logger.js';
+import { forwardHttpRequest } from '../lib/proxyForward.js';
 import { sovitsSupervisor } from '../services/sovits.js';
 
 export const sovitsProxyRouter = Router();
@@ -29,29 +29,6 @@ export const sovitsProxyRouter = Router();
  * 代理那条必须挂在全局 `express.json()` 之前（否则 multipart / 流式会被消费掉）。
  */
 export const sovitsServiceRouter = Router();
-
-/** 逐跳首部（RFC 7230）不能透传，否则会破坏连接管理 */
-const HOP_BY_HOP = new Set([
-  'connection',
-  'keep-alive',
-  'proxy-authenticate',
-  'proxy-authorization',
-  'te',
-  'trailer',
-  'transfer-encoding',
-  'upgrade',
-]);
-
-function filterHeaders(headers: http.IncomingHttpHeaders, host: string): http.OutgoingHttpHeaders {
-  const result: http.OutgoingHttpHeaders = {};
-  for (const [key, value] of Object.entries(headers)) {
-    if (value === undefined) continue;
-    if (HOP_BY_HOP.has(key.toLowerCase())) continue;
-    result[key] = value;
-  }
-  result.host = host;
-  return result;
-}
 
 function unavailable(res: Response, detail: string): void {
   const status = sovitsSupervisor.status();
@@ -101,47 +78,12 @@ sovitsProxyRouter.use((req: Request, res: Response) => {
 });
 
 function forward(req: Request, res: Response): void {
-  let target: URL;
-  try {
-    target = new URL(config.sovits.baseUrl);
-  } catch {
-    unavailable(res, `服务地址不合法：${config.sovits.baseUrl}`);
-    return;
-  }
-
-  // 挂载点已被 Express 剥离，req.url 就是 Python 侧的路径（含查询串）
-  const path = req.url && req.url !== '' ? req.url : '/';
-
-  const proxyReq = http.request(
-    {
-      protocol: target.protocol,
-      hostname: target.hostname,
-      port: target.port || (target.protocol === 'https:' ? 443 : 80),
-      method: req.method,
-      path,
-      headers: filterHeaders(req.headers, target.host),
-    },
-    (proxyRes) => {
-      res.writeHead(proxyRes.statusCode ?? 502, filterHeaders(proxyRes.headers, target.host));
-      proxyRes.pipe(res);
-    },
-  );
-
-  proxyReq.on('error', (error: Error) => {
-    logger.warn('GPT-SoVITS 代理失败', { path, message: error.message });
-    if (res.headersSent) {
-      res.end();
-      return;
-    }
-    unavailable(res, error.message);
+  forwardHttpRequest(req, res, {
+    baseUrl: config.sovits.baseUrl,
+    label: 'GPT-SoVITS ',
+    timeoutMs: config.sovits.proxyTimeoutMs,
+    onUnavailable: unavailable,
   });
-
-  // 客户端提前断开时，别让上游继续跑（尤其是长达数分钟的合成请求）
-  res.on('close', () => {
-    if (!res.writableEnded) proxyReq.destroy();
-  });
-
-  req.pipe(proxyReq);
 }
 
 /** 供 `/api/health` 汇总展示，避免前端再打一次请求 */

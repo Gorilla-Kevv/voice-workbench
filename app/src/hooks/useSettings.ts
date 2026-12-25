@@ -19,7 +19,6 @@ function readStored(): AppSettings {
  */
 export function useSettings() {
   const [settings, setSettings] = useState<AppSettings>(() => readStored());
-  const [version, setVersion] = useState(0);
 
   useEffect(() => {
     try {
@@ -27,7 +26,6 @@ export function useSettings() {
     } catch {
       // 隐私模式下写入失败时忽略
     }
-    setVersion((prev) => prev + 1);
   }, [settings]);
 
   const update = useCallback(<K extends keyof AppSettings>(key: K, value: AppSettings[K]) => {
@@ -40,5 +38,5 @@ export function useSettings() {
 
   const reset = useCallback(() => setSettings(DEFAULT_SETTINGS), []);
 
-  return { settings, update, patch, reset, version };
+  return { settings, update, patch, reset };
 }

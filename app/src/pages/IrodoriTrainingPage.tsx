@@ -76,7 +76,9 @@ export function IrodoriTrainingPage({ onGoSynth }: { onGoSynth?: () => void }) {
   const [uploading, setUploading] = useState(false);
 
   const [prepareJobId, setPrepareJobId] = useState<string | null>(null);
+  const [prepareRunning, setPrepareRunning] = useState(false);
   const [trainJobId, setTrainJobId] = useState<string | null>(null);
+  const [trainRunning, setTrainRunning] = useState(false);
   const [trainedSpeaker, setTrainedSpeaker] = useState<string | null>(null);
 
   const [steps, setSteps] = useState<number | null>(null);
@@ -178,9 +180,10 @@ export function IrodoriTrainingPage({ onGoSynth }: { onGoSynth?: () => void }) {
     setTrainedSpeaker(null);
     try {
       // 整备要编 latent，先让本系统内其它服务的常驻模型让位（irodori 自己的推理模型由服务端入队前卸载）
-      void focusBeforeRun('irodori-tts', 3600);
+      await focusBeforeRun('irodori-tts', 3600);
       const response = await irodoriApi.trainPrepare(planPayload);
       setPrepareJobId(response.job.id);
+      setPrepareRunning(true);
       toast.info('数据整备已入队', { description: '它会先卸载常驻模型，再把音频编成 latent。' });
     } catch (rawError) {
       setError(normalize(rawError));
@@ -189,6 +192,7 @@ export function IrodoriTrainingPage({ onGoSynth }: { onGoSynth?: () => void }) {
 
   const onPrepareDone = useCallback(
     (job: IrodoriJob) => {
+      setPrepareRunning(false);
       if (job.state !== 'succeeded') return;
       void refreshDatasets();
       const artifacts = job.artifacts as { dataset_id?: string };
@@ -217,7 +221,7 @@ export function IrodoriTrainingPage({ onGoSynth }: { onGoSynth?: () => void }) {
     setTrainedSpeaker(null);
     try {
       // 训练是小时级长任务，仲裁持有期给 6 小时（对齐 GPT-SoVITS 训练页），过期前任务早已收尾
-      void focusBeforeRun('irodori-training', 6 * 3600);
+      await focusBeforeRun('irodori-training', 6 * 3600);
       const response = await irodoriApi.train({
         dataset_id: datasetId,
         steps: effectiveSteps,
@@ -225,6 +229,7 @@ export function IrodoriTrainingPage({ onGoSynth }: { onGoSynth?: () => void }) {
         ...(batchMode === 'manual' ? { batch } : {}),
       });
       setTrainJobId(response.job.id);
+      setTrainRunning(true);
       toast.info('训练已入队', {
         description: `${effectiveSteps} 步 · ${batchMode === 'manual' ? `batch ${batch}` : '自动 batch'}；期间合成会返回 409。`,
       });
@@ -234,6 +239,7 @@ export function IrodoriTrainingPage({ onGoSynth }: { onGoSynth?: () => void }) {
   };
 
   const onTrainDone = useCallback((job: IrodoriJob) => {
+    setTrainRunning(false);
     if (job.state !== 'succeeded') return;
     const artifacts = job.artifacts as IrodoriTrainArtifacts;
     const speaker = artifacts?.speaker?.speaker_id;
@@ -389,7 +395,7 @@ export function IrodoriTrainingPage({ onGoSynth }: { onGoSynth?: () => void }) {
                 </p>
                 <Button
                   className="w-full"
-                  disabled={!plan.ready_to_prepare || prepareJobId !== null}
+                  disabled={!plan.ready_to_prepare || prepareRunning}
                   onClick={() => void startPrepare()}
                 >
                   <ArrowRight className="size-4" />
@@ -473,7 +479,7 @@ export function IrodoriTrainingPage({ onGoSynth }: { onGoSynth?: () => void }) {
               </div>
             </div>
 
-            <Button className="w-full" disabled={!datasetId || trainJobId !== null} onClick={() => void startTrain()}>
+            <Button className="w-full" disabled={!datasetId || trainRunning} onClick={() => void startTrain()}>
               <Sparkles className="size-4" />
               开始训练（{effectiveSteps} 步）
             </Button>

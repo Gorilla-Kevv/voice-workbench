@@ -760,7 +760,7 @@ export function TrainingPage({ onGoSettings }: { onGoSettings?: () => void } = {
     if (!validate()) return;
     // 训练最吃显存：开跑前把另一端的常驻模型（网易 TTS / 转写）全部卸掉。
     // 训练动辄数小时，仲裁持有期必须覆盖全程（默认 10 分钟根本不够）
-    void focusBeforeRun('training', 6 * 3600);
+    await focusBeforeRun('training', 6 * 3600);
     setSubmitting(true);
     setJob(null);
     try {

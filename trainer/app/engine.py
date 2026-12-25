@@ -92,19 +92,36 @@ def canonical(name: str) -> str:
     return _TRAINING_ALIASES.get(name, name)
 
 
+def _invalidate_vram_cache() -> None:
+    try:
+        from .runtime import invalidate_vram_cache  # noqa: PLC0415
+
+        invalidate_vram_cache()
+    except Exception:  # noqa: BLE001 - 单测 stub 场景下 runtime 可能不存在
+        pass
+
+
 class EngineHandle:
     """一次引擎占用的句柄。推荐用 `with` 或显式 `release()`。"""
 
-    def __init__(self, registry: "EngineRegistry", name: str, reason: str) -> None:
+    def __init__(
+        self,
+        registry: "EngineRegistry",
+        name: str,
+        reason: str,
+        keep_resident: bool = False,
+    ) -> None:
         self._registry = registry
         self.name = name
         self.reason = reason
+        self.keep_resident = keep_resident
         self.acquired_at = time.time()
         self.released = False
 
-    def release(self) -> None:
+    def release(self, unload: Optional[bool] = None) -> None:
         if not self.released:
-            self._registry.release(self.name)
+            should_unload = (not self.keep_resident) if unload is None else bool(unload)
+            self._registry.release(self.name, unload=should_unload)
             self.released = True
 
     def __enter__(self) -> "EngineHandle":
@@ -118,16 +135,26 @@ class EngineHandle:
             "engine": self.name,
             "reason": self.reason,
             "held_s": round(time.time() - self.acquired_at, 1),
+            "keep_resident": self.keep_resident,
         }
 
 
 class EngineRegistry:
-    """引擎互斥调度器。全局唯一，挂在 `api.Context` 上。"""
+    """引擎互斥调度器。全局唯一，挂在 `api.Context` 上。
+
+    分离三个独立状态：
+    - `_resident`：当前常驻显存的推理引擎（跨请求保留，切其它引擎时自动卸载）；
+    - `_in_use_engine` / `_in_use_count`：当前正在执行中的引擎与引用计数（防并发互拆）；
+    - `_training_engine`：当前独占显卡的训练引擎（仅在准入通过后置位，绝不因失败死锁）。
+    """
 
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
         self._lock = threading.RLock()
         self._active: Optional[str] = None
+        self._resident: Optional[str] = None
+        self._in_use_engine: Optional[str] = None
+        self._in_use_count: int = 0
         self._reason: str = ""
         self._since: float = 0.0
         self._unloaders: Dict[str, Callable[[], None]] = {}
@@ -142,13 +169,19 @@ class EngineRegistry:
 
     # ---------- 占用 ----------
 
-    def acquire(self, name: str, reason: str = "", required_mb: Optional[int] = None) -> EngineHandle:
-        """独占获取引擎。被占用且无法让位时抛 `AdmissionError`。
+    def acquire(
+        self,
+        name: str,
+        reason: str = "",
+        required_mb: Optional[int] = None,
+        keep_resident: bool = False,
+        already_loaded: bool = False,
+    ) -> EngineHandle:
+        """获取引擎。被占用且无法让位时抛 `AdmissionError`。
 
-        `required_mb`：**按请求参数的显存需求**，来自各板块自己的门槛表（如 ASR 的
-        `catalog.required_vram_mb(backend, size, precision, model)`，阶段 42/坑 72 同款
-        参数化）。给了就用它做准入；不给（None）回落到 `ENGINES[name].required_mb`
-        静态档。注册表仍只管「哪个引擎有资格持卡」，参数化的真源留在板块侧。
+        `required_mb`：按请求参数的显存需求；None 回落到 `ENGINES[name].required_mb`。
+        `keep_resident`：句柄释放时保留模型常驻显存（切其它引擎或显式 unload 才卸载）。
+        `already_loaded`：调用方确认该模型已在显存中时跳过重复显存准入检查。
         """
         name = canonical(name)
         info = ENGINES.get(name)
@@ -156,26 +189,72 @@ class EngineRegistry:
             raise AdmissionError("ENGINE_UNKNOWN", "未知引擎：%s" % name, retryable=False)
 
         with self._lock:
-            if info.training:
-                # 训练上场：先请走一切推理引擎
-                self._release_active_locked(force=True)
-                self._training_engine = name
-            elif self._training_engine:
+            if self._training_engine:
                 raise AdmissionError(
                     "GPU_BUSY_TRAINING",
                     "训练正在占用显卡，无法启动%s。等训练结束或取消后重试。" % info.label,
                     retryable=True,
                     retry_after_s=20,
                 )
-            elif self._active and self._active != name:
-                self._release_active_locked(force=True)
 
-            self._check_vram_locked(info, required_mb)
+            if self._in_use_count > 0 and self._in_use_engine != name:
+                holder_label = (
+                    ENGINES[self._in_use_engine].label
+                    if self._in_use_engine in ENGINES
+                    else str(self._in_use_engine)
+                )
+                raise AdmissionError(
+                    "ENGINE_BUSY",
+                    "%s 正在执行中，无法切换到%s。请等待当前任务完成后重试。" % (holder_label, info.label),
+                    retryable=True,
+                    retry_after_s=5,
+                )
+
+            if info.training:
+                if self._in_use_count > 0:
+                    raise AdmissionError(
+                        "ENGINE_BUSY",
+                        "显卡正被其它任务占用，无法启动%s。请等待完成后重试。" % info.label,
+                        retryable=True,
+                        retry_after_s=5,
+                    )
+                # 先请走常驻推理引擎并刷新显存读数，再做准入校验；
+                # 准入失败时绝不置 _training_engine，避免永久死锁。
+                self._unload_resident_and_active_locked()
+                _invalidate_vram_cache()
+                self._check_vram_locked(info, required_mb)
+                self._training_engine = name
+                self._active = name
+                self._in_use_engine = name
+                self._in_use_count = 1
+                self._reason = reason
+                self._since = time.time()
+                return EngineHandle(self, name, reason, keep_resident=False)
+
+            # 推理引擎：切换时卸掉前一个常驻/活跃引擎
+            switched = False
+            if self._resident and self._resident != name:
+                self._unload_engine_locked(self._resident)
+                self._resident = None
+                switched = True
+            if self._active and self._active != name:
+                self._unload_engine_locked(self._active)
+                self._active = None
+                switched = True
+            if switched:
+                _invalidate_vram_cache()
+
+            if not already_loaded:
+                self._check_vram_locked(info, required_mb)
 
             self._active = name
+            self._in_use_engine = name
+            self._in_use_count += 1
+            if keep_resident:
+                self._resident = name
             self._reason = reason
             self._since = time.time()
-            return EngineHandle(self, name, reason)
+            return EngineHandle(self, name, reason, keep_resident=keep_resident)
 
     def _check_vram_locked(self, info: EngineInfo, required_mb: Optional[int] = None) -> None:
         """显存准入。未知剩余显存（返回 None）时放行，交由 torch 自己报错。"""
@@ -200,56 +279,67 @@ class EngineRegistry:
                 retry_after_s=10,
             )
 
-    def release(self, name: str) -> None:
+    def release(self, name: str, unload: bool = True) -> None:
         name = canonical(name)
         with self._lock:
-            if self._active == name:
-                self._release_active_locked()
+            if self._in_use_engine == name and self._in_use_count > 0:
+                self._in_use_count -= 1
             if self._training_engine == name:
                 self._training_engine = None
+            if self._in_use_count == 0:
+                if self._in_use_engine == name:
+                    self._in_use_engine = None
+                if self._active == name:
+                    self._active = None
+                    self._reason = ""
+                    self._since = 0.0
+                if unload:
+                    self._unload_engine_locked(name)
+                    if self._resident == name:
+                        self._resident = None
+                    _invalidate_vram_cache()
 
-    def _release_active_locked(self, force: bool = False) -> None:
-        """释放当前引擎。训练锁住时不允许被顺带释放，除非 `force`。"""
-        active = self._active
-        if not active:
-            return
-        if self._training_engine and not force:
-            return
-        unloader = self._unloaders.get(active)
+    def _unload_engine_locked(self, name: str) -> None:
+        unloader = self._unloaders.get(name)
         if unloader is not None:
             try:
                 unloader()
             except Exception:  # noqa: BLE001 - 卸载失败也要把状态清掉，否则永远占着
                 pass
+
+    def _unload_resident_and_active_locked(self) -> None:
+        seen = set()
+        for target in (self._active, self._resident):
+            if target and target not in seen:
+                self._unload_engine_locked(target)
+                seen.add(target)
+        for name in list(self._unloaders.keys()):
+            if name not in seen:
+                self._unload_engine_locked(name)
+                seen.add(name)
         self._active = None
+        self._resident = None
         self._reason = ""
         self._since = 0.0
 
     def unload_all(self) -> None:
-        """释放一切。用于服务关闭与「手动释放显存」按钮。
-
-        注意：`active` 只是任务锁；模型可能在两次任务之间仍常驻（例如 GPT-SoVITS
-        的 worker 管线）。只 `_release_active_locked()` 会漏掉这些「已加载但不活跃」
-        的引擎，所以这里要把注册过的 unloader 全跑一遍（活跃的那个已经在 release
-        里卸过，跳过避免重复）。
-        """
+        """释放一切。用于服务关闭与「手动释放显存」按钮。"""
         with self._lock:
-            active = self._active
-            self._release_active_locked(force=True)
-            for name, unloader in list(self._unloaders.items()):
-                if name == active:
-                    continue
-                try:
-                    unloader()
-                except Exception:  # noqa: BLE001 - 一个卸载失败不能挡住其它
-                    pass
+            self._unload_resident_and_active_locked()
+            self._in_use_engine = None
+            self._in_use_count = 0
             self._training_engine = None
+            _invalidate_vram_cache()
 
     # ---------- 状态 ----------
 
     @property
     def active(self) -> Optional[str]:
         return self._active
+
+    @property
+    def resident(self) -> Optional[str]:
+        return self._resident
 
     def status(self) -> dict:
         free = free_vram_mb()
@@ -258,6 +348,7 @@ class EngineRegistry:
             return {
                 "active": active,
                 "active_label": ENGINES[active].label if active in ENGINES else None,
+                "resident": self._resident,
                 "reason": self._reason,
                 "held_s": round(time.time() - self._since, 1) if self._since else 0.0,
                 "training": self._training_engine,
@@ -273,6 +364,7 @@ class EngineRegistry:
         return {
             "active": status["active"],
             "active_label": status["active_label"],
+            "resident": status["resident"],
             "training": status["training"],
             "free_vram_mb": status["free_vram_mb"],
         }

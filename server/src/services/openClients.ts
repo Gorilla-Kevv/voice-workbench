@@ -177,15 +177,18 @@ export function requestUpstream(
     );
 
     req.setTimeout(timeoutMs, () => {
-      req.destroy(new Error(`上游 ${runtime} 在 ${Math.round(timeoutMs / 1000)}s 内未响应`));
+      req.destroy(new Error(`OPEN_UPSTREAM_TIMEOUT: 上游 ${runtime} 在 ${Math.round(timeoutMs / 1000)}s 内未响应`));
     });
     req.on('error', (error) => {
       const message = error.message || String(error);
-      if (/ECONNREFUSED|ECONNRESET|socket hang up|EHOSTUNREACH|未响应/i.test(message)) {
+      if (message.startsWith('OPEN_UPSTREAM_TIMEOUT:')) {
+        reject(new Error(message));
+        return;
+      }
+      if (/ECONNREFUSED|ECONNRESET|socket hang up|EHOSTUNREACH/i.test(message)) {
         reject(new RuntimeUnreachableError(runtime, message));
         return;
       }
-      // 超时是「服务活着但太慢」：503 + retryable，hint 说清可以加大 timeout_ms
       reject(new Error(`OPEN_UPSTREAM_TIMEOUT: ${message}`));
     });
 

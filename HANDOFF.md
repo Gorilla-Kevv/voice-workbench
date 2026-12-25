@@ -21,8 +21,8 @@
 | GPT-SoVITS | **辅助服务**（训练链 + 批量合成仍靠它）：Python 3.9 整合包 + FastAPI；端口 9881 |
 | IndexTTS `indextts/` | 第四个运行时之一：独立 venv + FastAPI；端口 9883 |
 | GPT-SoVITS v5 `gsv5/` | **第五个运行时**（阶段 36）：`gsv5/.venv`（**py3.12 + torch 2.7.1+cu128**）+ FastAPI；端口 **9885**，`npm run dev:gsv5` 拉起。上游 main 只读 clone 在 `gsv5/upstream/`；v5 权重 `gsv5/upstream/GPT_SoVITS/pretrained_models/gsv-v5-pretrained/`（s2Gv5dev/s2Gv5turbo/vocoder）+ s1v3.ckpt hardlink 共享整合包；端点 `/health` `/v1/catalog` `/v1/warmup|unload` `/v1/synth`；`GSV5_DEVICE=cpu` 可显式 CPU。**纯推理底模**（上游无 v5 训练配置，训练仍走整合包 v2ProPlus） |
-| Irodori-TTS `irodori/` | **日语特化**（阶段 30 接入中：30-1 环境 + 30-2 推理链路 + 30-3 长尾护栏 + 30-4 长参考 + **30-5 训练 S1+S2 已完成**，剩 30-6 训练编排 / 30-7 前端）：独立 venv（**py3.12 + torch 2.10.0+cu128**）+ FastAPI；端口 9884 |
-| CosyVoice3 `cosyvoice/` | **第六个运行时**（阶段 48）：`cosyvoice/.venv`（**py3.10 + torch 2.3.1+cu121**）+ FastAPI；端口 **9886**，`npm run dev:cosyvoice` 拉起。上游只读 clone 在 `cosyvoice/upstream/CosyVoice`；权重 `cosyvoice/models/Fun-CosyVoice3-0.5B/`（约 5.4GB，ModelScope）；端点 `/health` `/v1/catalog` `/v1/warmup|unload` `/v1/synth`；Windows 加载补丁（`torch.load`→cpu / ONNX provider 回落）在 `app/engine.py`。**只接推理，不接训练**（0.5B 全量微调显存账 >13GB + Linux DeepSpeed）。**权重已就位**（2026-11-10 下载并逐文件校验：12 项 / 5.05GB，`cosyvoice/models/Fun-CosyVoice3-0.5B/`，gitignore）；**三模式真机冒烟通过**（零样本 / instruct2 四川话 / 跨语种日语，24kHz），**实测 RTF 4.5~6.2**（8GB 卡，比预估 0.6~2.0 慢一个量级；短句可用、长文不实用）；导入期依赖与 `<|endofprompt|>` 两个真 bug 见坑 117 |
+| Irodori-TTS `irodori/` | **日语特化**（阶段 30 已落地：环境 / 推理链路 / 长尾护栏 / 长参考 / S1+S2 训练 + **30-6 训练编排与 30-7 前端已上线**）：独立 venv（**py3.12 + torch 2.10.0+cu128**）+ FastAPI；端口 9884 |
+| CosyVoice3 `cosyvoice/` | **第六个运行时**（阶段 48）：`cosyvoice/.venv`（**py3.10 + torch 2.3.1+cu121**）+ FastAPI；端口 **9886**，`npm run dev:cosyvoice` 拉起。上游只读 clone 在 `cosyvoice/upstream/CosyVoice`；权重 `cosyvoice/models/Fun-CosyVoice3-0.5B/`（12 项 / 5.05GB，ModelScope）；端点 `/health` `/v1/catalog` `/v1/warmup|unload` `/v1/synth`；Windows 加载补丁（`torch.load`→cpu / ONNX provider 回落）在 `app/engine.py`。**只接推理，不接训练**（0.5B 全量微调显存账 >13GB + Linux DeepSpeed）。**权重已就位**（2026-11-10 下载并逐文件校验：12 项 / 5.05GB，`cosyvoice/models/Fun-CosyVoice3-0.5B/`，gitignore）；**三模式真机冒烟通过**（零样本 / instruct2 四川话 / 跨语种日语，24kHz），**实测 RTF 4.5~6.2**（8GB 卡；短句可用、长文不实用）；导入期依赖与 `<|endofprompt|>` 两个真 bug 见坑 117 |
 | 模型 | GPT-SoVITS v2ProPlus（本地 GPU）、MiMo（云端 API）、Confucius4-TTS / R2T2（本地，需自行下载权重）、Irodori v4.1-Small（日语，int4 推理档 + bf16 训练基座）、CosyVoice3-0.5B（方言/多语种，24kHz） |
 
 ### 运行环境路径（新会话直接照抄，别重新找）
@@ -57,11 +57,11 @@
 7. Irodori-TTS：第四个 Python 运行时 `irodori/`，日语特化克隆与 Speaker Inversion 固化训练，长尾护栏与多片段长参考
 8. GPT-SoVITS v5：第五个 Python 运行时 `gsv5/`，上游 main 核心源码与双变体（v5turbo / v5dev）零样本推理底模接入，SettingsPage 服务卡与侧栏状态卡全链路贯通
 9. CosyVoice3：第六个 Python 运行时 `cosyvoice/`，Fun-CosyVoice3-0.5B 推理接入（9 语言 + 18 中文方言 / 自然语言 instruct），含 Windows 加载补丁与独立 py3.10 venv
-9. AI 声音知识图谱与规范导出包：`knowledge-atlas/` Linear 风格交互门户与 `knowledge-export/` 规范手册包，知识收集整合工作流 `knowledge-inbox/`
-10. DDSP-SVC 训练入口（阶段 44）：两段式 `preprocess → train_reflow` 编排、数据/时长约束、最终权重补存、产物 `.pt + config.yaml` 归位、前端训练卡与共用训练结果卡
-11. GPT-SoVITS 本地合成迁移与 `.pth` 单权重（阶段 45）：通用合成固定 MiMo，本地合成与权重选择（零样本 / 只选 `.pth` / 成对）迁到批量合成页；音色库与 `/v1/weights` 接受纯 `.pth`，worker 缺一侧时显式配同版本预训练底模；设置页只保留 MiMo API Key
-12. Irodori 语气提示 + IndexTTS 分段情感（阶段 46）：Irodori 日语页明示 emoji 语气标记（🤭/😮‍💨/😆/😭/🥱）并改为插入光标；IndexTTS 新增 `/v1/synth/segments` 与「单段 / 分段情感」编辑器，每段独立预设情感 + 强度，服务端逐段生成并拼接（段间停顿 + 5ms 淡入淡出）；设置页 GPT-SoVITS 卡新增「包含能力」列表（RVC/DDSP-SVC/ASR/UVR5 状态 + 单独卸载/全部卸载）
-13. UVR5 保持生产、PyMSS 试迁移已否决（阶段 47 / 47补1）：曾完成独立 py3.12 runtime + bridge/check/train_cli + 9 模型清单与 `PymssEngine` 全套适配；**用户耳听确认 4_HP-Vocal 杂声多，且 8GB 显存下 UVR5 更优**，生产代码已回滚为纯 UVR5（无 `UVR_BACKEND`/`pymss_*`），`pymss/` 仅保留未接入的实验记录；`engine.unload_all` 的真 bug 修复保留
+10. AI 声音知识图谱与规范导出包：`knowledge-atlas/` Linear 风格交互门户与 `knowledge-export/` 规范手册包，知识收集整合工作流 `knowledge-inbox/`
+11. DDSP-SVC 训练入口（阶段 44）：两段式 `preprocess → train_reflow` 编排、数据/时长约束、最终权重补存、产物 `.pt + config.yaml` 归位、前端训练卡与共用训练结果卡
+12. GPT-SoVITS 本地合成迁移与 `.pth` 单权重（阶段 45）：通用合成固定 MiMo，本地合成与权重选择（零样本 / 只选 `.pth` / 成对）迁到批量合成页；音色库与 `/v1/weights` 接受纯 `.pth`，worker 缺一侧时显式配同版本预训练底模；设置页只保留 MiMo API Key
+13. Irodori 语气提示 + IndexTTS 分段情感（阶段 46）：Irodori 日语页明示 emoji 语气标记（🤭/😮‍💨/😆/😭/🥱）并改为插入光标；IndexTTS 新增 `/v1/synth/segments` 与「单段 / 分段情感」编辑器，每段独立预设情感 + 强度，服务端逐段生成并拼接（段间停顿 + 5ms 淡入淡出）；设置页 GPT-SoVITS 卡新增「包含能力」列表（RVC/DDSP-SVC/ASR/UVR5 状态 + 单独卸载/全部卸载）
+14. UVR5 保持生产、PyMSS 试迁移已否决（阶段 47 / 47补1）：曾完成独立 py3.12 runtime + bridge/check/train_cli + 9 模型清单与 `PymssEngine` 全套适配；**用户耳听确认 4_HP-Vocal 杂声多，且 8GB 显存下 UVR5 更优**，生产代码已回滚为纯 UVR5（无 `UVR_BACKEND`/`pymss_*`），`pymss/` 仅保留未接入的实验记录；`engine.unload_all` 的真 bug 修复保留
 
 ### 非目标
 
@@ -75,7 +75,7 @@
 
 | 目录 | 职责 |
 | --- | --- |
-| `app/src/pages/` | 14 个页面：通用合成、批量合成、音色设计、声音克隆、音色库、历史、训练、语音变声、歌声转换、语音转文本、网易合成、网易转写、**IndexTTS 合成**、设置 |
+| `app/src/pages/` | 18 个页面：通用合成、批量合成、音色设计、声音克隆、音色库、产出记录、训练、语音变声、歌声转换、语音转文本、网易合成、网易转写、IndexTTS 合成、Irodori 日语合成、Irodori 训练、GPT-SoVITS v5、CosyVoice3 合成、设置 |
 | `app/src/lib/providers/` | Provider 抽象：`mimo`（云端）、`gpt-sovits`（本地）、`selfhosted`（自定义） |
 | `app/src/lib/voices.ts` | 音色库客户端（`/api/voicelib/*`，网关托管、跨模型通用；含浏览器端音频时长探测） |
 | `app/src/lib/netease.ts` | 网易模块客户端（`/api/netease/*`，含 NDJSON 流式转写解析） |
@@ -146,7 +146,7 @@
   错误码：`NO_JA_ONLY` / `REF_REQUIRED` / `REF_CONFLICT` / `REF_TOO_SHORT` / `VOICE_NOT_FOUND` /
   `TEXT_TOO_LONG` / `VRAM_INSUFFICIENT`(503) / `ENGINE_BUSY`(409，含「上一次仍在收尾」) /
   `ENGINE_LOAD_FAILED`(503) / `IRODORI_TIMEOUT`(504)
-- Irodori 训练端点（阶段 30-5/30-6，**尚未在网关透传**，前端 30-7 才用）：
+- Irodori 训练端点（阶段 30-5/30-6/30-7 **均已落地**，经 `/api/irodori/*` 透传）：
   `POST /v1/train/plan`（**只体检不执行**：三步状态 + 数据诊断 + 步数档/估时 + batch 推荐预览）、
   `POST /v1/train/upload`（multipart + zip，落 `<data_dir>/uploads/<dataset_id>/`）、
   `POST /v1/train/prepare`（入队跑 S1+S2，返回 job；**与推理互斥**，入队前会卸载常驻模型、

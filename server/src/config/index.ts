@@ -49,8 +49,8 @@ export const config = {
     generalMax: num(process.env.RATE_LIMIT_GENERAL_MAX, 120),
   },
 
-  /** 允许的跨域来源，逗号分隔；* 表示全部 */
-  corsOrigin: process.env.CORS_ORIGIN?.trim() || '*',
+  /** 允许的跨域来源，逗号分隔；留空则仅放行本机 localhost / 127.0.0.1；* 表示全部 */
+  corsOrigin: process.env.CORS_ORIGIN?.trim() || '',
 
   /** 前端构建产物目录（生产环境静态托管） */
   staticDir: process.env.STATIC_DIR?.trim() || '',

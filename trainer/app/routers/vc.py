@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import shutil
 import uuid
 from pathlib import Path
@@ -74,10 +75,15 @@ def make_vc_runner(ctx):
         def progress(fraction: float, message: str) -> None:
             ctx.store.update(job, progress=round(float(fraction), 3), message=message)
 
-        handle = ctx.engines.acquire("rvc", reason="语音变声：%s" % source.name)
+        handle = ctx.engines.acquire(
+            "rvc",
+            reason="语音变声：%s" % source.name,
+            keep_resident=True,
+            already_loaded=bool(ctx.vc.status().get("loaded")),
+        )
         try:
             if cancel_event.is_set():
-                return {"job_id": job.id, "cancelled": True}
+                raise asyncio.CancelledError()
             info = await asyncio.to_thread(
                 ctx.vc.convert,
                 src=source,
@@ -164,16 +170,24 @@ def register(app: FastAPI, ctx) -> None:
     @app.post("/v1/vc/models/load", tags=["vc"])
     def vc_load_model(model: str = Form("")) -> Any:
         """热加载一个音色（切换音色不必重启服务）。"""
-        handle = ctx.engines.acquire("rvc", reason="加载变声模型")
+        handle = ctx.engines.acquire(
+            "rvc",
+            reason="加载变声模型",
+            keep_resident=True,
+            already_loaded=bool(ctx.vc.status().get("loaded")),
+        )
         try:
             status = ctx.vc.load(model)
+        except Exception:
+            handle.release(unload=True)
+            raise
         finally:
             handle.release()
         return {"ok": True, **status}
 
     @app.post("/v1/vc/models/unload", tags=["vc"])
     def vc_unload_model() -> Any:
-        ctx.vc.unload()
+        ctx.engines.release("rvc", unload=True)
         return {"ok": True, "message": "已释放变声模型"}
 
     @app.post("/v1/vc/models/upload", tags=["vc"])
@@ -254,11 +268,20 @@ def register(app: FastAPI, ctx) -> None:
             out_dir = ctx.settings.outputs_dir / "vc" / token
             out_dir.mkdir(parents=True, exist_ok=True)
             target = out_dir / "converted.wav"
-            handle = ctx.engines.acquire("rvc", reason="语音变声（同步）")
+            handle = ctx.engines.acquire(
+                "rvc",
+                reason="语音变声（同步）",
+                keep_resident=True,
+                already_loaded=bool(ctx.vc.status().get("loaded")),
+            )
             try:
-                info = ctx.vc.convert(src=src, out_path=target, model_key=model.strip(), **{
-                    k: v for k, v in request.items() if k not in {"source", "model"}
-                })
+                info = await asyncio.to_thread(
+                    ctx.vc.convert,
+                    src=src,
+                    out_path=target,
+                    model_key=model.strip(),
+                    **{k: v for k, v in request.items() if k not in {"source", "model"}},
+                )
             finally:
                 handle.release()
             # 同时给绝对路径与 Web 路径：前者供服务端自身/排障使用，

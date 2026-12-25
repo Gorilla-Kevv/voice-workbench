@@ -237,7 +237,7 @@ export function IrodoriTtsPage() {
     void (async () => {
       try {
         // 开跑前把本系统内其它服务的常驻模型让出去（仲裁失败不阻塞，准入由服务端把关）
-        void focusBeforeRun('irodori-tts', 3600);
+        await focusBeforeRun('irodori-tts', 3600);
         const payload = override ?? buildPayload();
         const response = await irodoriApi.synthesize(payload);
         setTimedOutPayload(null);

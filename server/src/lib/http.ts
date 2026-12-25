@@ -62,7 +62,6 @@ export async function postJson<T>(options: FetchOptions): Promise<T> {
         body: body === undefined ? undefined : JSON.stringify(body),
         signal: controller.signal,
       });
-      clearTimeout(timer);
 
       const elapsed = Date.now() - startedAt;
       const text = await response.text();
@@ -96,7 +95,6 @@ export async function postJson<T>(options: FetchOptions): Promise<T> {
         });
       }
     } catch (error) {
-      clearTimeout(timer);
       lastError = error;
 
       if (error instanceof AppError) throw error;
@@ -121,6 +119,8 @@ export async function postJson<T>(options: FetchOptions): Promise<T> {
         retryable: true,
         details: error instanceof Error ? error.message : String(error),
       });
+    } finally {
+      clearTimeout(timer);
     }
   }
 

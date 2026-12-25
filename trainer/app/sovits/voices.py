@@ -20,7 +20,9 @@ GPT-SoVITS 与「预置音色」型 TTS 最大的不同：**它没有任何内�
 
 from __future__ import annotations
 
+import contextlib
 import json
+import os
 import shutil
 import threading
 import time
@@ -28,10 +30,55 @@ import uuid
 import wave
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
-from ..errors import BadRequestError, NotFoundError
+from ..errors import BadRequestError, NotFoundError, SovitsError
 from . import catalog
+
+_LOCK_TIMEOUT_S = 5.0
+_LOCK_STALE_S = 15.0
+_LOCK_RETRY_S = 0.02
+
+
+@contextlib.contextmanager
+def _index_file_lock(index_path: Path) -> Iterator[None]:
+    """跨进程排他锁（与 Node voiceLibrary.ts / irodori si_train.py 同一锁文件）。"""
+    index_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = index_path.parent / "voices.json.lock"
+    deadline = time.monotonic() + _LOCK_TIMEOUT_S
+    acquired = False
+    while time.monotonic() < deadline:
+        try:
+            fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            try:
+                os.write(fd, str(os.getpid()).encode("ascii"))
+            finally:
+                os.close(fd)
+            acquired = True
+            break
+        except FileExistsError:
+            try:
+                if time.time() - lock_path.stat().st_mtime > _LOCK_STALE_S:
+                    lock_path.unlink(missing_ok=True)
+                    continue
+            except OSError:
+                continue
+            time.sleep(_LOCK_RETRY_S)
+    if not acquired:
+        raise SovitsError(
+            "音色库索引正被其它进程写入，获取锁超时",
+            hint="请稍后重试；若持续出现，请检查并移除 voicelib/voices.json.lock。",
+            code="VOICELIB_LOCK_TIMEOUT",
+            status=503,
+            retryable=True,
+        )
+    try:
+        yield
+    finally:
+        try:
+            lock_path.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 #: 兜底语种。空值、非法值一律回落到它。
 DEFAULT_PROMPT_LANG = "zh"
@@ -252,6 +299,7 @@ class VoiceLibrary:
 
         audio_path: Path
         origin: str
+        created_managed = False
         if content is not None:
             suffix = Path(filename or "audio.wav").suffix.lower() or ".wav"
             if suffix not in ALLOWED_SUFFIXES:
@@ -269,6 +317,7 @@ class VoiceLibrary:
             voice_id = uuid.uuid4().hex[:12]
             audio_path = self._audio_dir / ("%s%s" % (voice_id, suffix))
             audio_path.write_bytes(content)
+            created_managed = True
             origin = "managed"
         else:
             source = Path(str(external_path)).expanduser()
@@ -276,6 +325,12 @@ class VoiceLibrary:
                 from . import bootstrap
 
                 source = (bootstrap.require().home / source).resolve()
+            suffix = source.suffix.lower()
+            if suffix not in ALLOWED_SUFFIXES:
+                raise BadRequestError(
+                    "不支持的音频格式：%s" % (suffix or "(无后缀)"),
+                    hint="可用格式：%s" % "、".join(sorted(ALLOWED_SUFFIXES)),
+                )
             if not source.is_file():
                 raise BadRequestError("指定的音频文件不存在：%s" % source)
             voice_id = uuid.uuid4().hex[:12]
@@ -299,10 +354,23 @@ class VoiceLibrary:
             created_at=now,
             updated_at=now,
         )
-        with self._lock:
-            self._items[voice.id] = voice
-            self._persist()
+        try:
+            with self._lock, _index_file_lock(self._index_path):
+                self._reload_locked(strict=True)
+                self._items[voice.id] = voice
+                self._persist()
+        except Exception:
+            if created_managed:
+                audio_path.unlink(missing_ok=True)
+            raise
         return voice
+
+    def _is_inside_audio_dir(self, candidate: Path) -> bool:
+        try:
+            rel = candidate.resolve().relative_to(self._audio_dir.resolve())
+            return bool(rel.parts)
+        except (OSError, ValueError):
+            return False
 
     def update(
         self,
@@ -314,8 +382,11 @@ class VoiceLibrary:
         tags: Optional[List[str]] = None,
         audio_path: Optional[str] = None,
     ) -> Voice:
-        voice = self.get(voice_id)
-        with self._lock:
+        with self._lock, _index_file_lock(self._index_path):
+            self._reload_locked(strict=True)
+            voice = self._items.get(voice_id)
+            if voice is None:
+                raise NotFoundError("音色不存在：%s" % voice_id, hint="它可能已被删除，请刷新列表。")
             if name is not None and name.strip():
                 voice.name = name.strip()
             if prompt_text is not None:
@@ -328,43 +399,68 @@ class VoiceLibrary:
                 voice.tags = list(tags)
             if audio_path is not None:
                 candidate = Path(audio_path).expanduser()
+                suffix = candidate.suffix.lower()
+                if suffix not in ALLOWED_SUFFIXES:
+                    raise BadRequestError(
+                        "不支持的音频格式：%s" % (suffix or "(无后缀)"),
+                        hint="可用格式：%s" % "、".join(sorted(ALLOWED_SUFFIXES)),
+                    )
                 if not candidate.is_file():
                     raise BadRequestError("指定的音频文件不存在：%s" % candidate)
                 voice.audio_path = str(candidate)
+                if not self._is_inside_audio_dir(candidate):
+                    voice.origin = "external"
                 voice.duration_s, voice.sample_rate = probe_audio(candidate)
                 voice.size_bytes = candidate.stat().st_size
             voice.updated_at = time.time()
             self._persist()
-        return voice
+            return voice
 
     def replace_audio(self, voice_id: str, content: bytes, filename: str) -> Voice:
         """替换音色音频（重新上传一段更干净的样本）。"""
-        voice = self.get(voice_id)
         suffix = Path(filename or "audio.wav").suffix.lower() or ".wav"
         if suffix not in ALLOWED_SUFFIXES:
             raise BadRequestError("不支持的音频格式：%s" % suffix)
-        target = self._audio_dir / ("%s%s" % (voice.id, suffix))
-        target.write_bytes(content)
-        with self._lock:
-            # 旧的托管文件在换扩展名后就是垃圾，顺手清理
+        with self._lock, _index_file_lock(self._index_path):
+            self._reload_locked(strict=True)
+            voice = self._items.get(voice_id)
+            if voice is None:
+                raise NotFoundError("音色不存在：%s" % voice_id, hint="它可能已被删除，请刷新列表。")
+            target = self._audio_dir / ("%s%s" % (voice.id, suffix))
             old = Path(voice.audio_path)
-            if voice.origin == "managed" and old.is_file() and old.resolve() != target.resolve():
+            was_managed = voice.origin == "managed"
+            target.write_bytes(content)
+            try:
+                voice.audio_path = str(target)
+                voice.origin = "managed"
+                voice.duration_s, voice.sample_rate = probe_audio(target)
+                voice.size_bytes = target.stat().st_size
+                voice.updated_at = time.time()
+                self._persist()
+            except Exception:
+                if not was_managed or old.resolve() != target.resolve():
+                    target.unlink(missing_ok=True)
+                raise
+            # 仅清理原本由本库托管且位于托管目录内的旧文件
+            if (
+                was_managed
+                and self._is_inside_audio_dir(old)
+                and old.is_file()
+                and old.resolve() != target.resolve()
+            ):
                 old.unlink(missing_ok=True)
-            voice.audio_path = str(target)
-            voice.origin = "managed"
-            voice.duration_s, voice.sample_rate = probe_audio(target)
-            voice.size_bytes = target.stat().st_size
-            voice.updated_at = time.time()
-            self._persist()
-        return voice
+            return voice
 
     def delete(self, voice_id: str) -> bool:
-        voice = self.get(voice_id)
-        with self._lock:
-            self._items.pop(voice_id, None)
+        with self._lock, _index_file_lock(self._index_path):
+            self._reload_locked(strict=True)
+            voice = self._items.pop(voice_id, None)
+            if voice is None:
+                raise NotFoundError("音色不存在：%s" % voice_id, hint="它可能已被删除，请刷新列表。")
             self._persist()
-        if voice.origin == "managed":
-            Path(voice.audio_path).unlink(missing_ok=True)
+        old = Path(voice.audio_path)
+        if voice.origin == "managed" and self._is_inside_audio_dir(old):
+            old.unlink(missing_ok=True)
         return True
 
     def import_raw(self, content: bytes, filename: str, subdir: str = "incoming") -> Path:
@@ -378,7 +474,6 @@ class VoiceLibrary:
 
     def copy_into_library(self, source: Path, name: str, prompt_text: str, prompt_lang: str, note: str = "") -> Voice:
         """把磁盘上的文件复制进托管目录并登记。批量准备语料时用得上。"""
-        self._refresh()
         suffix = source.suffix.lower()
         voice_id = uuid.uuid4().hex[:12]
         target = self._audio_dir / ("%s%s" % (voice_id, suffix))
@@ -399,9 +494,14 @@ class VoiceLibrary:
             created_at=now,
             updated_at=now,
         )
-        with self._lock:
-            self._items[voice.id] = voice
-            self._persist()
+        try:
+            with self._lock, _index_file_lock(self._index_path):
+                self._reload_locked(strict=True)
+                self._items[voice.id] = voice
+                self._persist()
+        except Exception:
+            target.unlink(missing_ok=True)
+            raise
         return voice
 
     # ------------------------------------------------------------------
@@ -443,35 +543,78 @@ class VoiceLibrary:
             }
             for voice in self._items.values()
         ]
+        tmp = self._index_path.parent / (
+            "voices.json.%d.%s.tmp" % (os.getpid(), uuid.uuid4().hex[:8])
+        )
+        data = json.dumps(payload, ensure_ascii=False, indent=2)
         try:
-            self._index_path.write_text(
-                json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
-            )
+            self._index_path.parent.mkdir(parents=True, exist_ok=True)
+            with open(tmp, "w", encoding="utf-8") as handle:
+                handle.write(data)
+                handle.flush()
+                os.fsync(handle.fileno())
+            last_error: Optional[BaseException] = None
+            for attempt in range(5):
+                try:
+                    os.replace(str(tmp), str(self._index_path))
+                    last_error = None
+                    break
+                except OSError as exc:
+                    last_error = exc
+                    if attempt < 4:
+                        time.sleep(0.025)
+            if last_error is not None:
+                raise last_error
             self._mtime = self._index_mtime()
-        except OSError:
-            pass
+        except Exception:
+            tmp.unlink(missing_ok=True)
+            raise
+
+    def _reload_locked(self, strict: bool = False) -> None:
+        items, _ = _parse_index(self._index_path, strict=strict)
+        self._items = items
+        self._mtime = self._index_mtime()
 
     def _load(self) -> None:
-        items, repaired = _parse_index(self._index_path)
+        items, repaired = _parse_index(self._index_path, strict=False)
         self._items = items
         self._mtime = self._index_mtime()
 
         # 发现历史脏数据（例如字面量 "undefined"）就顺手落盘修正：
         # 否则备份出去、或拷贝到另一台机器时，脏数据会跟着一起走。
         if repaired:
-            self._persist()
+            with self._lock, _index_file_lock(self._index_path):
+                self._reload_locked(strict=True)
+                self._persist()
 
 
-def _parse_index(index_path: Path) -> Tuple[Dict[str, Voice], bool]:
+def _parse_index(index_path: Path, strict: bool = False) -> Tuple[Dict[str, Voice], bool]:
     """读索引文件 → (记录表, 是否发现待修复的脏语种)。"""
     items: Dict[str, Voice] = {}
     if not index_path.is_file():
         return items, False
-    try:
-        raw = json.loads(index_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return items, False
-    if not isinstance(raw, list):
+    raw: Any = None
+    parsed_ok = False
+    last_error: Optional[BaseException] = None
+    for attempt in range(3):
+        try:
+            raw = json.loads(index_path.read_text(encoding="utf-8"))
+            parsed_ok = True
+            break
+        except (OSError, json.JSONDecodeError) as exc:
+            last_error = exc
+            if attempt < 2:
+                time.sleep(0.025)
+    if not parsed_ok or not isinstance(raw, list):
+        if strict:
+            detail = str(last_error) if last_error is not None else "索引根节点不是数组"
+            raise SovitsError(
+                "音色库索引文件损坏或暂不可读（%s），已中止写入以防覆盖丢失" % detail,
+                hint="请检查 voicelib/voices.json 是否为合法 JSON 后重试。",
+                code="VOICELIB_INDEX_CORRUPT",
+                status=500,
+                retryable=True,
+            )
         return items, False
     # 「是否需要落盘」必须拿**磁盘上的原始值**判断：内存里的值已经被
     # normalize_prompt_lang 改好了，拿它去比对永远相等，脏数据就永远写不回去。

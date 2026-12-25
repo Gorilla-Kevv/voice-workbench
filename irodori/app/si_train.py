@@ -22,6 +22,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import queue as queue_module
@@ -31,10 +32,11 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Iterator, Optional
 
 from . import config
 from .config import Settings
@@ -771,6 +773,41 @@ def publish_speaker(
     }
 
 
+@contextlib.contextmanager
+def _voicelib_lock(index_path: Path, timeout_s: float = 5.0, stale_s: float = 15.0) -> Iterator[None]:
+    """跨进程排他锁（与 Node voiceLibrary.ts / trainer voices.py 同一锁文件）。"""
+    index_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = index_path.parent / "voices.json.lock"
+    deadline = time.monotonic() + timeout_s
+    acquired = False
+    while time.monotonic() < deadline:
+        try:
+            fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            try:
+                os.write(fd, str(os.getpid()).encode("ascii"))
+            finally:
+                os.close(fd)
+            acquired = True
+            break
+        except FileExistsError:
+            try:
+                if time.time() - lock_path.stat().st_mtime > stale_s:
+                    lock_path.unlink(missing_ok=True)
+                    continue
+            except OSError:
+                continue
+            time.sleep(0.02)
+    if not acquired:
+        raise TimeoutError("音色库索引正被其它进程写入，获取锁超时")
+    try:
+        yield
+    finally:
+        try:
+            lock_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 def register_speaker_embed(
     settings: Settings,
     *,
@@ -781,11 +818,10 @@ def register_speaker_embed(
 
     ⚠️ 这是**第三个写同一份 JSON 的进程**（网关 Node、trainer Python、现在还有我们）。
     铁律照走（坑 27 / 坑 65）：
-    - **写之前必须重读磁盘**（网关每次操作都重读，我们没有那个频率，所以只在
-      这一刻读一次并只改目标记录的这一个键）；
+    - **写之前必须加跨进程文件锁并重读磁盘**；
     - 其它字段**原样保留**（不重建成白名单，否则会把网关刚写的字段抹掉）；
     - 缺失的新字段不写（不塞 null/空值污染磁盘形状）；
-    - 原子写（临时文件 + replace），断电不会留半个 JSON。
+    - 原子写（唯一临时文件 + fsync + os.replace），断电/并发不会留半个 JSON。
 
     找不到 voice_id 时返回 None —— 训练本身就成功了，登记失败不该把任务判成失败。
     """
@@ -793,35 +829,64 @@ def register_speaker_embed(
     if not path.is_file():
         return None
     try:
-        records = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return None
-    if not isinstance(records, list):
-        return None
+        with _voicelib_lock(path):
+            records: Any = None
+            parsed_ok = False
+            for attempt in range(3):
+                try:
+                    records = json.loads(path.read_text(encoding="utf-8"))
+                    parsed_ok = True
+                    break
+                except (OSError, json.JSONDecodeError):
+                    if attempt < 2:
+                        time.sleep(0.025)
+            if not parsed_ok or not isinstance(records, list):
+                return None
 
-    target = next(
-        (item for item in records if isinstance(item, dict) and item.get("id") == voice_id), None
-    )
-    if target is None:
+            target = next(
+                (item for item in records if isinstance(item, dict) and item.get("id") == voice_id), None
+            )
+            if target is None:
+                return None
+
+            embeds = target.get("speaker_embeds")
+            if not isinstance(embeds, list):
+                embeds = []
+            # 同一个 speaker_id 重复训练 → 覆盖同一条（按 speaker_id 去重，而不是无脑 append）
+            embeds = [item for item in embeds if not (isinstance(item, dict) and item.get("speaker_id") == entry.get("speaker_id"))]
+            embeds.append(entry)
+            target["speaker_embeds"] = embeds
+
+            temp = path.parent / f"voices.json.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+            data = json.dumps(records, ensure_ascii=False, indent=2)
+            try:
+                with open(temp, "w", encoding="utf-8") as handle:
+                    handle.write(data)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                last_error: Optional[BaseException] = None
+                for attempt in range(5):
+                    try:
+                        os.replace(str(temp), str(path))
+                        last_error = None
+                        break
+                    except OSError as exc:
+                        last_error = exc
+                        if attempt < 4:
+                            time.sleep(0.025)
+                if last_error is not None:
+                    raise last_error
+            except Exception:
+                temp.unlink(missing_ok=True)
+                raise
+            return {
+                "voice_id": voice_id,
+                "voice_name": str(target.get("name") or ""),
+                "speaker_embeds_count": len(embeds),
+                "index": str(path),
+            }
+    except (OSError, TimeoutError):
         return None
-
-    embeds = target.get("speaker_embeds")
-    if not isinstance(embeds, list):
-        embeds = []
-    # 同一个 speaker_id 重复训练 → 覆盖同一条（按 speaker_id 去重，而不是无脑 append）
-    embeds = [item for item in embeds if not (isinstance(item, dict) and item.get("speaker_id") == entry.get("speaker_id"))]
-    embeds.append(entry)
-    target["speaker_embeds"] = embeds
-
-    temp = path.with_suffix(path.suffix + ".tmp")
-    temp.write_text(json.dumps(records, ensure_ascii=False, indent=2), encoding="utf-8")
-    temp.replace(path)
-    return {
-        "voice_id": voice_id,
-        "voice_name": str(target.get("name") or ""),
-        "speaker_embeds_count": len(embeds),
-        "index": str(path),
-    }
 
 
 # --------------------------------------------------------------------------

@@ -59,8 +59,10 @@ export function ModelEditDialog({ model, open, onOpenChange, onSaved }: ModelEdi
   const handleSave = async () => {
     setSaving(true);
     try {
+      let targetId = model.id;
       if (nameChanged) {
         const result = await modelsApi.rename(model.id, name.trim());
+        targetId = result.new_id;
         if (result.renamed.length > 0) {
           toast.success(`已重命名为「${result.name}」`, {
             description: `联动改名的文件：${result.renamed.map((rel) => rel.split('/').pop()).join('、')}`,
@@ -68,7 +70,7 @@ export function ModelEditDialog({ model, open, onOpenChange, onSaved }: ModelEdi
         }
       }
       if (metaChanged) {
-        await modelsApi.update(model.id, {
+        await modelsApi.update(targetId, {
           display_name: displayName,
           note,
           tags: tags.split(/[,，]/).map((tag) => tag.trim()).filter(Boolean),

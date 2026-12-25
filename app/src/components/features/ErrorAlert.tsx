@@ -25,7 +25,7 @@ export function ErrorAlert({ error, onRetry, onDismiss }: ErrorAlertProps) {
     UPSTREAM_TIMEOUT: 'MiMo 侧响应超时，稍后重试通常可恢复',
   };
 
-  const hint = hints[error.code];
+  const hint = error.hint || hints[error.code];
 
   return (
     <Alert variant="destructive" className="relative">

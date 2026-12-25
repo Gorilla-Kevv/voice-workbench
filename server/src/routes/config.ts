@@ -26,17 +26,18 @@ configRouter.get('/', (_req, res) => {
 configRouter.post('/verify', async (req, res, next) => {
   try {
     const { apiKey, baseUrl } = req.body as { apiKey?: string; baseUrl?: string };
+    const usingServerKey = !apiKey?.trim();
     const key = apiKey?.trim() || config.mimoApiKey;
 
     if (!key) {
       throw new AppError(401, 'MISSING_API_KEY', '请先填写 API Key 再验证');
     }
 
-    const result = await verifyApiKey(key, baseUrl);
+    const result = await verifyApiKey(key, baseUrl, { usingServerKey });
     if (result.ok) {
       res.json({
         ok: true,
-        data: { valid: true, message: result.message, usingServerKey: !apiKey?.trim() },
+        data: { valid: true, message: result.message, usingServerKey },
       });
       return;
     }

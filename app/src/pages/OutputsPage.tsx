@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, Archive, Check, Clock, Copy, Download, FileAudio, Loader2, Play, RefreshCw, Search, Trash2 } from 'lucide-react';
 import { toast } from 'sonner';
 import { Badge } from '@/components/ui/badge';
@@ -116,15 +116,16 @@ export function OutputsPage({
   const [expandedId, setExpandedId] = useState<string | null>(null);
   /** 云端记录展开后读出的音频（一次读取同时缓存，避免重复读库与地址泄漏） */
   const [audioCache, setAudioCache] = useState<Record<string, { blobs: Blob[]; urls: string[] }>>({});
+  const audioCacheRef = useRef(audioCache);
+  audioCacheRef.current = audioCache;
   const [zippingId, setZippingId] = useState<string | null>(null);
   const [copied, setCopied] = useState<string | null>(null);
 
-  // 卸载时释放全部临时地址
+  // 卸载时释放全部临时地址（经 ref 读最新缓存，避免闭包捕获初始空对象）
   useEffect(
     () => () => {
-      Object.values(audioCache).forEach((entry) => entry.urls.forEach((url) => URL.revokeObjectURL(url)));
+      Object.values(audioCacheRef.current).forEach((entry) => entry.urls.forEach((url) => URL.revokeObjectURL(url)));
     },
-    // eslint-disable-next-line react-hooks/exhaustive-deps
     [],
   );
 

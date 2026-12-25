@@ -992,14 +992,15 @@ def _subprocess_env(device: str) -> Dict[str, str]:
 
 
 def _pick_interval(total_steps: int) -> int:
-    """选一个能整除总步数、且不超过 2000 的验证/存档间隔。"""
+    """选一个能整除总步数、且不超过 2000 的验证/存档间隔；无合适约数时回落到合理下限。"""
     total_steps = max(1, int(total_steps))
     if total_steps <= 2000:
         return total_steps
-    for candidate in range(2000, 0, -1):
+    min_interval = max(100, min(500, total_steps // 20))
+    for candidate in range(2000, min_interval - 1, -1):
         if total_steps % candidate == 0:
             return candidate
-    return total_steps
+    return min(2000, max(100, total_steps // 4))
 
 
 def _rewrite_interval(

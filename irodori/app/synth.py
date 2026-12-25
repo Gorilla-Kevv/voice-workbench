@@ -23,6 +23,7 @@ import base64
 import io
 import json
 import os
+import re
 import random
 import re
 import threading
@@ -334,11 +335,26 @@ def resolve_reference(settings: Settings, payload: SynthPayload) -> dict[str, An
     }
 
     if payload.speaker_id:
+        speaker_id = payload.speaker_id.strip()
+        if not re.fullmatch(r"[A-Za-z0-9._-]+", speaker_id) or ".." in speaker_id:
+            raise IrodoriError(
+                "SPEAKER_ID_INVALID",
+                f"固化音色标识不合法：{payload.speaker_id!r}",
+                "speaker_id 只能包含字母、数字、下划线、连字符和单个点号，不能包含路径分隔符或 '..'。",
+            )
         speakers_dir = settings.data_dir / "speakers"
-        candidates = [speakers_dir / f"{payload.speaker_id}.speaker.safetensors"]
-        if candidates[0].is_file():
-            result["ref_embed"] = str(candidates[0])
-            result["speaker_id"] = payload.speaker_id
+        target = (speakers_dir / f"{speaker_id}.speaker.safetensors").resolve()
+        try:
+            target.relative_to(speakers_dir.resolve())
+        except ValueError as error:
+            raise IrodoriError(
+                "SPEAKER_ID_INVALID",
+                f"固化音色标识越界：{payload.speaker_id!r}",
+                "请勿在 speaker_id 中传入路径。",
+            ) from error
+        if target.is_file():
+            result["ref_embed"] = str(target)
+            result["speaker_id"] = speaker_id
             result["ref_source"] = "speaker_embed"
             return result
         found = sorted(speakers_dir.glob("*.speaker.safetensors")) if speakers_dir.is_dir() else []
@@ -401,17 +417,13 @@ def run_synthesis(settings: Settings, payload: SynthPayload) -> dict[str, Any]:
         # 算进预算的话，任何小于 20s 的预算都会让第一次请求必然 504（本机实测踩到）。
         # 加载失败有它自己的错误码（ENGINE_LOAD_FAILED），不需要护栏兜。
         runtime, _ = engine.load(settings)
-        return _run_with_watchdog(settings, payload, reference, runtime)
-    except IrodoriError as error:
-        # ⚠️ 超时是「放弃请求、但合成还在收尾」：合成权必须留给工作线程自己放。
-        # 在这里放掉，下一个请求会立刻拿到锁、然后和孤儿一起抢上游的 _infer_lock。
-        if error.code != "IRODORI_TIMEOUT":
-            engine.release_busy()
-        raise
-    except Exception:
-        # 走到这里说明工作线程根本没起来（start 失败等）：合成权没人会放，自己放掉
+    except BaseException:
+        # 工作线程尚未启动，释放权仍在请求线程手中
         engine.release_busy()
         raise
+    # 一旦进入 _run_with_watchdog 且 worker.start() 成功，释放权完全移交工作线程 finally；
+    # 请求线程不再二次释放，杜绝异常路径解开并发请求 B 的锁（P0-6）。
+    return _run_with_watchdog(settings, payload, reference, runtime)
 
 
 def _run_with_watchdog(
@@ -446,7 +458,12 @@ def _run_with_watchdog(
             engine.release_busy()
 
     worker = threading.Thread(target=target, name="irodori-synth", daemon=True)
-    worker.start()
+    try:
+        worker.start()
+    except BaseException:
+        # 工作线程未能启动，释放权尚未移交，由请求线程兜底释放
+        engine.release_busy()
+        raise
     worker.join(budget)
 
     if worker.is_alive():

@@ -54,6 +54,7 @@ def run_cover(
     conversion: Optional[Dict[str, Any]] = None,
     mix: Optional[Dict[str, Any]] = None,
     progress: Optional[ProgressFn] = None,
+    engines: Any = None,
 ) -> Dict[str, Any]:
     """执行一次完整翻唱。返回三件套与每个阶段的耗时。"""
     separation = separation or {}
@@ -100,22 +101,37 @@ def run_cover(
     instrumental = separation_result.instrumental
 
     # ---------- 2. 转换 ----------
+    # 分离阶段已释放 uvr5 锁，这里才单独获取 svc 锁，避免嵌套持锁互踩
     report(0.4, "开始歌声转换")
     converted = out_dir / "converted.wav"
-    convert_info = engine.convert(
-        src=vocal_src,
-        out_path=converted,
-        model_path=Path(model_path),
-        key=float(conversion.get("key", 0.0)),
-        spk_id=int(conversion.get("spk_id", 1)),
-        spk_mix=conversion.get("spk_mix"),
-        f0_method=str(conversion.get("f0_method") or ""),
-        quality=str(conversion.get("quality") or "standard"),
-        formant_shift=float(conversion.get("formant_shift", 0.0)),
-        threshold_db=float(conversion.get("threshold_db", -45.0)),
-        slice_segments=bool(conversion.get("slice_segments", True)),
-        progress=lambda f, m: report(0.4 + 0.45 * f, m),
+    svc_handle = (
+        engines.acquire(
+            "svc",
+            reason="翻唱转换：%s" % src.name,
+            keep_resident=True,
+            already_loaded=bool(engine.status().get("loaded")),
+        )
+        if engines is not None
+        else None
     )
+    try:
+        convert_info = engine.convert(
+            src=vocal_src,
+            out_path=converted,
+            model_path=Path(model_path),
+            key=float(conversion.get("key", 0.0)),
+            spk_id=int(conversion.get("spk_id", 1)),
+            spk_mix=conversion.get("spk_mix"),
+            f0_method=str(conversion.get("f0_method") or ""),
+            quality=str(conversion.get("quality") or "standard"),
+            formant_shift=float(conversion.get("formant_shift", 0.0)),
+            threshold_db=float(conversion.get("threshold_db", -45.0)),
+            slice_segments=bool(conversion.get("slice_segments", True)),
+            progress=lambda f, m: report(0.4 + 0.45 * f, m),
+        )
+    finally:
+        if svc_handle is not None:
+            svc_handle.release()
     stages.append(
         {
             "key": "convert",

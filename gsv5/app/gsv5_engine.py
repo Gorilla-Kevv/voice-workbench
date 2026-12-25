@@ -24,7 +24,18 @@ from .config import REQUIRED_VRAM_MB, Settings, VARIANTS
 from .errors import Gsv5Error
 
 
-def free_vram_mb() -> int | None:
+_SMI_LOCK = threading.Lock()
+_SMI_TTL_S = 2.0
+_SMI_CACHE: dict = {"ts": 0.0, "value": None}
+
+
+def free_vram_mb(*, force: bool = False) -> int | None:
+    now = time.monotonic()
+    with _SMI_LOCK:
+        if not force and _SMI_CACHE["ts"] > 0.0 and (now - _SMI_CACHE["ts"]) < _SMI_TTL_S:
+            return _SMI_CACHE["value"]
+
+    value: int | None = None
     try:
         import subprocess
 
@@ -33,14 +44,24 @@ def free_vram_mb() -> int | None:
             capture_output=True,
             text=True,
             timeout=10,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
-        return int(out.stdout.strip().splitlines()[0])
+        if out.returncode == 0:
+            value = int(out.stdout.strip().splitlines()[0])
     except Exception:
+        value = None
+
+    if value is None:
         try:
             free, _total = torch.cuda.mem_get_info()
-            return int(free / 1024 / 1024)
+            value = int(free / 1024 / 1024)
         except Exception:
-            return None
+            value = None
+
+    with _SMI_LOCK:
+        _SMI_CACHE["ts"] = time.monotonic()
+        _SMI_CACHE["value"] = value
+    return value
 
 
 class Gsv5Engine:
@@ -94,7 +115,7 @@ class Gsv5Engine:
             device = self.settings.device
             req_mb = REQUIRED_VRAM_MB.get(variant, 3072)
             if device == "cuda" and torch.cuda.is_available():
-                free_mb = free_vram_mb()
+                free_mb = free_vram_mb(force=True)
                 if free_mb is not None and free_mb < req_mb:
                     raise Gsv5Error(
                         "VRAM_INSUFFICIENT",

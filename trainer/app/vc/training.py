@@ -967,7 +967,9 @@ def run(
                 "stages": [r.to_dict() for r in results],
             }
         adapter_path = models_target / ("%s.lora.pt" % request.clean_name)
-        info = lora.finetune(            settings,
+        merged_path = models_target / ("%s.pth" % request.clean_name)
+        info = lora.finetune(
+            settings,
             base_model=Path(base),
             exp_dir=exp_dir,
             out_path=adapter_path,
@@ -976,16 +978,23 @@ def run(
             batch_size=int(request.batch_size),
             learning_rate=float(request.learning_rate),
             progress=lambda f, m: emit(0.5 + 0.4 * float(f), m),
+            merged_out_path=merged_path,
         )
-        # 顺手产出一个"底模 + 适配器已折入"的成品，方便直接用于推理
-        merged_path = models_target / ("%s.pth" % request.clean_name)
-        shutil.copy2(str(base), str(merged_path))
+        merged_layers = int(info.get("merged_layers", 0))
+        if merged_layers <= 0:
+            return {
+                "ok": False,
+                "error": "LoRA 权重合并失败：没有命中任何可合并层",
+                "hint": "请检查底模架构是否与 LoRA 注入目标层匹配。",
+                "stages": [r.to_dict() for r in results],
+            }
         results.append(
             StageResult(
                 key="train",
                 label="LoRA 微调（rank=%d）" % request.rank,
                 ok=True,
-                detail="注入 %d 层，可训练参数 %d" % (info["injected_layers"], info["trainable_params"]),
+                detail="注入 %d 层，合并 %d 层，可训练参数 %d"
+                % (info["injected_layers"], merged_layers, info["trainable_params"]),
                 elapsed_s=info["elapsed_s"],
                 outputs=[str(adapter_path), str(merged_path)],
             )

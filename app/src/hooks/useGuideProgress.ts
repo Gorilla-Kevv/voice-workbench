@@ -59,7 +59,7 @@ export function markGuideEvent(key: string): void {
 }
 
 export function useGuideProgress(guide: Guide) {
-  const [, force] = useState(0);
+  const [tick, force] = useState(0);
 
   useEffect(() => {
     const listener = () => force((value) => value + 1);
@@ -69,7 +69,10 @@ export function useGuideProgress(guide: Guide) {
     };
   }, []);
 
-  const done = useMemo(() => new Set(progressState[guide.id] ?? []), [guide.id]);
+  const done = useMemo(() => {
+    void tick;
+    return new Set(progressState[guide.id] ?? []);
+  }, [guide.id, tick]);
 
   const toggle = useCallback(
     (stepId: string) => {

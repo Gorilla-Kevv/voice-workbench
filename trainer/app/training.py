@@ -550,9 +550,8 @@ class TrainEngine:
 
     def _slice_input(self, request: TrainRequest, context: TrainContext) -> Path:
         """切分的输入：降噪后的目录优先，其次人声分离的输出，否则原始语料目录。"""
-        denoised = context.dataset_dir / "denoised"
-        if request.run_denoise and denoised.is_dir():
-            return denoised
+        if request.run_denoise:
+            return context.dataset_dir / "denoised"
         return self._corpus_root(request, context)
 
     def _step_asr(self, request: TrainRequest, context: TrainContext) -> Step:
@@ -823,15 +822,18 @@ class TrainEngine:
         self.store.log(job, "实验目录：%s" % context.workdir)
 
         # 让出显卡：训练脚本需要完整的显存，常驻的推理管线必须先释放
-        self.store.log(job, "正在释放推理模型以让出显存…")
-        self.hooks.start()
-        self.store.log(job, "显存已让出，训练期间合成功能会暂时不可用", "warn")
-        self.store.update(job, message="开始执行训练流水线")
+        hooks_started = False
         try:
+            self.store.log(job, "正在释放推理模型以让出显存…")
+            self.hooks.start()
+            hooks_started = True
+            self.store.log(job, "显存已让出，训练期间合成功能会暂时不可用", "warn")
+            self.store.update(job, message="开始执行训练流水线")
             return await self._run_steps(job, request, context, steps, skipped, cancel_event)
         finally:
-            self.hooks.finish()
-            self.store.log(job, "已释放训练占用，推理模型会在下次合成时重新加载")
+            if hooks_started:
+                self.hooks.finish()
+                self.store.log(job, "已释放训练占用，推理模型会在下次合成时重新加载")
 
     async def _run_steps(
         self,
@@ -952,7 +954,8 @@ class TrainEngine:
                     "提示：有效语音不足 1 分钟，官方的「少样本微调」建议至少 1 分钟",
                     "warn",
                 )
-            context.list_path = context.dataset_dir / "train.list"
+            if not request.run_asr:
+                context.list_path = context.dataset_dir / "train.list"
 
     def _inline_list(self, job: Job, context: TrainContext) -> None:
         """由同名 .lab / .txt 生成官方清单：`wav|speaker|lang|text`。"""

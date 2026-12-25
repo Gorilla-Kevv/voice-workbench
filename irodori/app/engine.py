@@ -234,8 +234,10 @@ def release_busy() -> None:
     ⚠️ 调用方是**合成工作线程**（而不是请求线程）：墙钟超时时请求线程会先返回 504，
     合成权必须留到工作线程自然结束才放 —— 见 `_RECOVERING` 的注释。
     """
-    if _BUSY_LOCK.locked():
+    try:
         _BUSY_LOCK.release()
+    except RuntimeError:
+        pass
 
 
 def is_recovering() -> bool:

@@ -159,10 +159,10 @@ export function NeteaseTtsPage({ onFallback }: { onFallback?: () => void } = {})
       .catch(() => setEngine(null));
   }, []);
 
-  const handleWarmup = () => {
+  const handleWarmup = async () => {
     setWarming(true);
     // 预热前先把 GPT-SoVITS 那边的常驻模型卸掉，显存整块留给主服务
-    void focusBeforeRun('netease-tts');
+    await focusBeforeRun('netease-tts');
     neteaseApi
       .ttsWarmup()
       .then((response) => {

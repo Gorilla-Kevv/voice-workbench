@@ -158,7 +158,13 @@ def _resolve_voice(settings: Settings, voice_id: str) -> dict[str, Any]:
                 path = str(clips[0].get("path") or "")
         if not path:
             break
-        return {"voice_id": voice_id, "voice_name": name, "path": Path(path), "ref_source": "voicelib"}
+        return {
+            "voice_id": voice_id,
+            "voice_name": name,
+            "path": Path(path),
+            "prompt_text": str(record.get("prompt_text") or "").strip(),
+            "ref_source": "voicelib",
+        }
 
     raise CosyvoiceError(
         "VOICE_NOT_FOUND",
@@ -236,16 +242,28 @@ def run_synthesis(settings: Settings, payload: SynthPayload) -> dict[str, Any]:
             f"文本 {len(payload.text)} 字，超过上限 {settings.max_text_length}",
             "拆成多段合成；CosyVoice 会在服务端按句切分，但超长会显著拉长单请求。",
         )
-    if payload.mode in {"zero_shot", "instruct2"} and not payload.prompt_text:
-        raise CosyvoiceError(
-            "PROMPT_TEXT_REQUIRED",
-            f"{payload.mode} 模式必须提供参考音频的逐字转写 prompt_text",
-            "用「音色库」里的转写，或改用 cross_lingual（不需要转写）。",
-        )
     if payload.mode == "instruct2" and not payload.instruct_text:
         raise CosyvoiceError("INSTRUCT_REQUIRED", "instruct2 模式必须提供 instruct_text", "例如「用四川话说这句话」。")
 
     reference = resolve_reference(settings, payload)
+    effective_prompt = (payload.prompt_text or "").strip() or str(reference.get("prompt_text") or "").strip()
+    if payload.mode == "zero_shot" and not effective_prompt:
+        raise CosyvoiceError(
+            "PROMPT_TEXT_REQUIRED",
+            "zero_shot 模式必须提供参考音频的逐字转写 prompt_text",
+            "用「音色库」里的转写，或改用 cross_lingual / instruct2（不需要转写）。",
+        )
+    if effective_prompt != payload.prompt_text:
+        payload = SynthPayload(
+            text=payload.text,
+            mode=payload.mode,
+            ref_voice=payload.ref_voice,
+            ref_path=payload.ref_path,
+            prompt_text=effective_prompt,
+            instruct_text=payload.instruct_text,
+            language=payload.language,
+            speed=payload.speed,
+        )
     loaded = engine.is_loaded()
     admission = engine.check_vram_admission(settings, loaded=loaded)
 

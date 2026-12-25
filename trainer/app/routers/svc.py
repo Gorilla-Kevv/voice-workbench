@@ -74,12 +74,16 @@ def make_svc_runner(ctx):
         def log(message: str, level: str = "info") -> None:
             ctx.store.log(job, message, level)
 
-        handle = ctx.engines.acquire("svc", reason="歌声转换：%s" % source.name)
-        try:
-            if cancel_event.is_set():
-                return {"job_id": job.id, "cancelled": True}
-
-            if mode == "convert":
+        if mode == "convert":
+            handle = ctx.engines.acquire(
+                "svc",
+                reason="歌声转换：%s" % source.name,
+                keep_resident=True,
+                already_loaded=bool(_svc_engine(ctx).status().get("loaded")),
+            )
+            try:
+                if cancel_event.is_set():
+                    raise asyncio.CancelledError()
                 log("直接转换干声：%s" % source.name)
                 target = out_dir / "converted.wav"
                 info = await asyncio.to_thread(
@@ -100,34 +104,37 @@ def make_svc_runner(ctx):
                 urls = {"output": "/files/svc/%s/%s" % (job.id, target.name)}
                 log("转换完成")
                 return {"job_id": job.id, "output": str(target), "urls": urls, "conversion": info}
+            finally:
+                handle.release()
 
-            log("翻唱向导开始：%s" % source.name)
-            result = await asyncio.to_thread(
-                run_cover,
-                settings=ctx.settings,
-                uvr5=ctx.uvr5,
-                engine=_svc_engine(ctx),
-                home=ctx.gpt_home(),
-                src=source,
-                model_path=Path(request.get("model") or ""),
-                out_dir=out_dir,
-                separation=request.get("separation") or {},
-                conversion=request,
-                mix=request.get("mix") or {},
-                progress=progress,
-            )
-            artifacts = result.get("artifacts") or {}
-            urls = {
-                name: "/files/svc/%s/%s" % (job.id, Path(path).name)
-                for name, path in artifacts.items()
-                if isinstance(path, str) and Path(path).is_file()
-            }
-            for stage in result.get("stages") or []:
-                log("%s：%s" % (stage.get("label"), "命中缓存" if stage.get("cached") else "完成"))
-            log("翻唱完成，用时 %.1fs" % result.get("elapsed_s", 0.0))
-            return {"job_id": job.id, **result, "urls": urls}
-        finally:
-            handle.release()
+        if cancel_event.is_set():
+            raise asyncio.CancelledError()
+        log("翻唱向导开始：%s" % source.name)
+        result = await asyncio.to_thread(
+            run_cover,
+            settings=ctx.settings,
+            uvr5=ctx.uvr5,
+            engine=_svc_engine(ctx),
+            home=ctx.gpt_home(),
+            src=source,
+            model_path=Path(request.get("model") or ""),
+            out_dir=out_dir,
+            separation=request.get("separation") or {},
+            conversion=request,
+            mix=request.get("mix") or {},
+            progress=progress,
+            engines=ctx.engines,
+        )
+        artifacts = result.get("artifacts") or {}
+        urls = {
+            name: "/files/svc/%s/%s" % (job.id, Path(path).name)
+            for name, path in artifacts.items()
+            if isinstance(path, str) and Path(path).is_file()
+        }
+        for stage in result.get("stages") or []:
+            log("%s：%s" % (stage.get("label"), "命中缓存" if stage.get("cached") else "完成"))
+        log("翻唱完成，用时 %.1fs" % result.get("elapsed_s", 0.0))
+        return {"job_id": job.id, **result, "urls": urls}
 
     return svc_runner
 
@@ -202,9 +209,17 @@ def register(app: FastAPI, ctx) -> None:
         if not target:
             raise SvcError("请提供模型路径或 model_id", code="MISSING_INPUT")
         engine = _svc_engine(ctx)
-        handle = ctx.engines.acquire("svc", reason="加载歌声转换模型")
+        handle = ctx.engines.acquire(
+            "svc",
+            reason="加载歌声转换模型",
+            keep_resident=True,
+            already_loaded=bool(engine.status().get("loaded")),
+        )
         try:
             status = engine.load(Path(target))
+        except Exception:
+            handle.release(unload=True)
+            raise
         finally:
             handle.release()
         return {"ok": True, **status}
@@ -212,7 +227,7 @@ def register(app: FastAPI, ctx) -> None:
     @app.post("/v1/svc/models/unload", tags=["svc"])
     def svc_unload_model() -> Any:
         """释放模型与显存。"""
-        _svc_engine(ctx).unload()
+        ctx.engines.release("svc", unload=True)
         return {"ok": True, "message": "已释放歌声转换模型"}
 
     @app.delete("/v1/svc/models", tags=["svc"])
@@ -419,29 +434,33 @@ async def _submit(
 
         out_dir = ctx.settings.outputs_dir / "svc" / uuid.uuid4().hex[:12]
         if mode == "cover":
-            handle = ctx.engines.acquire("svc", reason="翻唱（同步）")
-            try:
-                result = run_cover(
-                    settings=ctx.settings,
-                    uvr5=ctx.uvr5,
-                    engine=ctx.svc,
-                    home=ctx.gpt_home(),
-                    src=src,
-                    model_path=Path(model.strip()),
-                    out_dir=out_dir,
-                    separation=separation or {},
-                    conversion=request,
-                    mix=mix or {},
-                )
-            finally:
-                handle.release()
+            result = await asyncio.to_thread(
+                run_cover,
+                settings=ctx.settings,
+                uvr5=ctx.uvr5,
+                engine=ctx.svc,
+                home=ctx.gpt_home(),
+                src=src,
+                model_path=Path(model.strip()),
+                out_dir=out_dir,
+                separation=separation or {},
+                conversion=request,
+                mix=mix or {},
+                engines=ctx.engines,
+            )
             return {"ok": True, **result}
 
-        handle = ctx.engines.acquire("svc", reason="转换（同步）")
+        handle = ctx.engines.acquire(
+            "svc",
+            reason="转换（同步）",
+            keep_resident=True,
+            already_loaded=bool(ctx.svc.status().get("loaded")),
+        )
         try:
             target = out_dir / "converted.wav"
             out_dir.mkdir(parents=True, exist_ok=True)
-            info = ctx.svc.convert(
+            info = await asyncio.to_thread(
+                ctx.svc.convert,
                 src=src,
                 out_path=target,
                 model_path=Path(model.strip()),

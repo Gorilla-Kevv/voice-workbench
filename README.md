@@ -10,6 +10,8 @@
 > [mimo-voice-studio](https://github.com/Gorilla-Kevv/mimo-voice-studio) 独立维护，
 > 站点：https://gorilla-kevv.github.io/mimo-voice-studio/
 > 本仓库不再包含任何线上部署配置，也无需线上服务器或网络资源。
+>
+> 当前工作台共 **18 个页面**、**6 个本地 Python 运行时**（`trainer` :9881、`netease` :9882、`indextts` :9883、`irodori` :9884、`gsv5` :9885、`cosyvoice` :9886）；知识手册重新编译可运行 `npm run knowledge:build`。
 
 ---
 

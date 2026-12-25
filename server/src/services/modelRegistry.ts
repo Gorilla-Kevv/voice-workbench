@@ -830,7 +830,8 @@ export function importModel(spec: ModelCategorySpec, opts: ImportOptions): Impor
     })();
     const policy = opts.onConflict ?? 'reject';
 
-    if (existingBytes === bytes && policy === 'reject') {
+    // reject 策略下只要同名文件已存在即拒绝（防止同名异大小静默覆盖已有权重）
+    if (policy === 'reject') {
       const rel = toRel(MODELS_ROOT, existing);
       const conflict: ImportConflict = {
         existing: { id: '', name: path.basename(filename, ext), rel, bytes: existingBytes },
@@ -879,15 +880,18 @@ export function importModel(spec: ModelCategorySpec, opts: ImportOptions): Impor
   };
 }
 
-/** 导入冲突（同名同大小）—— 用独立错误类型，路由层据此返回 409 + 结构化信息 */
+/** 导入冲突（同名文件已存在）—— 用独立错误类型，路由层据此返回 409 + 结构化信息 */
 export class ModelImportConflict extends ModelRegistryError {
   readonly conflict: ImportConflict;
   constructor(conflict: ImportConflict) {
+    const sameSize = conflict.existing.bytes === conflict.incoming.bytes;
     super(
       409,
       'MODEL_DUPLICATE',
-      `「${conflict.existing.rel}」已存在且大小相同（${conflict.existing.bytes} 字节）`,
-      '选「跳过」保留现有文件，或选「保留两份」自动加 -1 后缀。',
+      sameSize
+        ? `「${conflict.existing.rel}」已存在且大小相同（${conflict.existing.bytes} 字节）`
+        : `「${conflict.existing.rel}」已存在同名文件（现有 ${conflict.existing.bytes} 字节，新文件 ${conflict.incoming.bytes} 字节）`,
+      '选「跳过」保留现有文件，选「覆盖」替换，或选「保留两份」自动加 -1 后缀。',
     );
     this.name = 'ModelImportConflict';
     this.conflict = conflict;

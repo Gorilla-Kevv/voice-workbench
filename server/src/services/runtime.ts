@@ -130,15 +130,18 @@ export class RuntimeSupervisor {
     return this.reachable;
   }
 
-  /** 幂等启动：已可达就复用；enabled 关着就不动。 */
-  async ensureStarted(): Promise<void> {
+  /** 幂等启动：同步占位防 TOCTOU 双拉起；已可达就复用；enabled 关着就不动。 */
+  ensureStarted(): Promise<void> {
     if (this.starting) return this.starting;
-    if (await this.probe()) return;
-    if (!this.enabled) return;
-    this.starting = this.spawnService().finally(() => {
-      this.starting = null;
+    const job = (async () => {
+      if (await this.probe()) return;
+      if (!this.enabled) return;
+      await this.spawnService();
+    })().finally(() => {
+      if (this.starting === job) this.starting = null;
     });
-    return this.starting;
+    this.starting = job;
+    return job;
   }
 
   private async spawnService(): Promise<void> {
@@ -298,6 +301,19 @@ export class RuntimeSupervisor {
     return { stopped, releasedVram, managed: true, reachable: this.reachable };
   }
 
+  /** 仅回收网关自己 spawn 的子进程（SIGTERM 优雅退出用，不误杀外部实例、不触发端口反查风暴）。 */
+  async stopManagedOnly(): Promise<void> {
+    const child = this.child;
+    if (!child || child.pid === undefined) return;
+    await this.releaseModels().catch(() => undefined);
+    this.stopping = true;
+    this.child = null;
+    killTreeLocal(child.pid);
+    setTimeout(() => {
+      this.stopping = false;
+    }, 10_000).unref?.();
+  }
+
   async setEnabled(next: boolean): Promise<{ enabled: boolean; reachable: boolean; stopped?: boolean; releasedVram?: boolean; managed?: boolean }> {
     this.enabled = next;
     writeFlag(this.flagFile, next);
@@ -325,12 +341,14 @@ export class RuntimeSupervisor {
   }
 }
 
+import { RUNTIME_SERVICES } from './serviceCatalog.js';
+
 export const neteaseSupervisor = new RuntimeSupervisor({
   id: 'netease',
   label: '网易 Confucius4-TTS',
   baseUrl: () => config.netease.baseUrl,
   script: 'scripts/netease.mjs',
-  unloadEndpoints: ['/v1/confucius/unload', '/v1/r2t2/unload'],
+  unloadEndpoints: [...RUNTIME_SERVICES.netease.releasePaths],
   // `netease` 足够特异（本项目目录名/脚本名都是它）；再带上 python 是为了覆盖
   // 「python 只继承了部分参数」的场景，但**必须与项目根路径同时出现**才生效
   hints: ['netease', 'confucius', 'r2t2'],
@@ -343,7 +361,7 @@ export const indexttsSupervisor = new RuntimeSupervisor({
   label: 'IndexTTS',
   baseUrl: () => config.indextts.baseUrl,
   script: 'scripts/indextts.mjs',
-  unloadEndpoints: ['/v1/unload'],
+  unloadEndpoints: [...RUNTIME_SERVICES.indextts.releasePaths],
   hints: ['indextts', 'index-tts'],
   defaultEnabled: false,
   readyTimeoutMs: 300_000,
@@ -354,7 +372,7 @@ export const irodoriSupervisor = new RuntimeSupervisor({
   label: 'Irodori-TTS（日语）',
   baseUrl: () => config.irodori.baseUrl,
   script: 'scripts/irodori.mjs',
-  unloadEndpoints: ['/v1/unload'],
+  unloadEndpoints: [...RUNTIME_SERVICES.irodori.releasePaths],
   // `irodori` 是本项目目录名/脚本名，足够特异；不要加入 `python` 这类泛词
   hints: ['irodori'],
   defaultEnabled: false,
@@ -366,7 +384,7 @@ export const gsv5Supervisor = new RuntimeSupervisor({
   label: 'GPT-SoVITS v5',
   baseUrl: () => config.gsv5.baseUrl,
   script: 'scripts/gsv5.mjs',
-  unloadEndpoints: ['/v1/unload'],
+  unloadEndpoints: [...RUNTIME_SERVICES.gsv5.releasePaths],
   hints: ['gsv5', 'gpt-sovits-v5', 'v5'],
   defaultEnabled: false,
   readyTimeoutMs: 300_000,
@@ -377,7 +395,7 @@ export const cosyvoiceSupervisor = new RuntimeSupervisor({
   label: 'CosyVoice3（方言/多语种）',
   baseUrl: () => config.cosyvoice.baseUrl,
   script: 'scripts/cosyvoice.mjs',
-  unloadEndpoints: ['/v1/unload'],
+  unloadEndpoints: [...RUNTIME_SERVICES.cosyvoice.releasePaths],
   // `cosyvoice` 是本项目目录名/脚本名，足够特异；不要加入 `python` 这类泛词
   hints: ['cosyvoice'],
   defaultEnabled: false,

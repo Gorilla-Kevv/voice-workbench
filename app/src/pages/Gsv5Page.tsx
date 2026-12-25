@@ -54,7 +54,10 @@ export function Gsv5Page() {
   const [promptLang, setPromptLang] = useState('zh');
   const [speedFactor, setSpeedFactor] = useState(1.0);
 
-  const results = useResultStack<Gsv5ResultItem>({ storageKey: 'gsv5-results' });
+  const results = useResultStack<Gsv5ResultItem>({
+    storageKey: 'gsv5-results',
+    onEvict: (item) => URL.revokeObjectURL(item.audioUrl),
+  });
 
   const refresh = useCallback(() => {
     void gsv5Api.health().then(setHealth).catch(() => setHealth(null));
@@ -119,7 +122,7 @@ export function Gsv5Page() {
     setLoading(true);
     void (async () => {
       try {
-        void focusBeforeRun('gpt-sovits-v5', 3600);
+        await focusBeforeRun('gpt-sovits-v5', 3600);
         const response = await gsv5Api.synthesize({
           text,
           text_lang: 'zh',
@@ -209,9 +212,9 @@ export function Gsv5Page() {
             ) : (
               <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
                 <span>GPT-SoVITS v5 服务未启动（第五运行时，默认不随主程序拉起）。</span>
-                <Button variant="outline" size="sm" className="h-7 text-xs" disabled={starting || serviceState === false} onClick={() => void startService()}>
+                <Button variant="outline" size="sm" className="h-7 text-xs" disabled={starting} onClick={() => void startService()}>
                   {starting ? <Loader2 className="size-3 animate-spin" /> : null}
-                  {serviceState === false ? '先在设置页开启服务' : '启动 v5 服务'}
+                  {starting ? '正在启动…' : serviceState === false ? '开启并启动 v5 服务' : '启动 v5 服务'}
                 </Button>
               </div>
             )}

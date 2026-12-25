@@ -21,7 +21,12 @@ const REPO_ROOT = path.resolve(HERE, '..', '..', '..');
 /** 与 trainer 的 Settings.voices_lib_dir 同一默认值、同一环境变量 */
 export const VOICE_LIB_DIR = (process.env.VOICES_LIB_DIR?.trim() || path.join(REPO_ROOT, 'voicelib')).replace(/[\\/]$/, '');
 const INDEX_PATH = path.join(VOICE_LIB_DIR, 'voices.json');
+const INDEX_LOCK_PATH = path.join(VOICE_LIB_DIR, 'voices.json.lock');
 const AUDIO_DIR = path.join(VOICE_LIB_DIR, 'voices');
+const LOCK_TIMEOUT_MS = 5_000;
+const LOCK_STALE_MS = 15_000;
+const LOCK_RETRY_MS = 20;
+const SLEEP_BUFFER = new Int32Array(new SharedArrayBuffer(4));
 
 /** 迁移前的老位置（音色库曾住在 trainer/.data 下） */
 const LEGACY_DIR = path.join(REPO_ROOT, 'trainer', '.data');
@@ -135,6 +140,100 @@ function isFile(target: string): boolean {
   }
 }
 
+function sleepSync(ms: number): void {
+  Atomics.wait(SLEEP_BUFFER, 0, 0, ms);
+}
+
+function normalizePathForCompare(target: string): string {
+  const resolved = path.resolve(target);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+function isInsideAudioDir(target: string): boolean {
+  const root = normalizePathForCompare(AUDIO_DIR);
+  const resolved = normalizePathForCompare(target);
+  const rel = path.relative(root, resolved);
+  return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
+}
+
+function validateExternalAudioPath(rawPath: string): string {
+  const source = rawPath.trim();
+  if (!source || !path.isAbsolute(source)) {
+    throw new VoiceLibraryError(
+      400,
+      'VOICE_PATH_INVALID',
+      `外部音频路径必须为本机绝对路径：${source}`,
+      '请填写本机绝对路径（相对路径不受支持）。',
+    );
+  }
+  const suffix = path.extname(source).toLowerCase();
+  if (!ALLOWED_SUFFIXES.has(suffix)) {
+    throw new VoiceLibraryError(
+      400,
+      'VOICE_FORMAT_UNSUPPORTED',
+      `不支持的音频格式：${suffix || '(无后缀)'}`,
+      `可用格式：${[...ALLOWED_SUFFIXES].join('、')}`,
+    );
+  }
+  if (!isFile(source)) {
+    throw new VoiceLibraryError(
+      400,
+      'VOICE_PATH_MISSING',
+      `指定的音频文件不存在：${source}`,
+      '请填写本机绝对路径（相对路径不受支持）。',
+    );
+  }
+  return source;
+}
+
+function withIndexLock<T>(fn: () => T): T {
+  fs.mkdirSync(VOICE_LIB_DIR, { recursive: true });
+  const deadline = Date.now() + LOCK_TIMEOUT_MS;
+  let acquired = false;
+  while (Date.now() < deadline) {
+    try {
+      const fd = fs.openSync(INDEX_LOCK_PATH, 'wx');
+      try {
+        fs.writeFileSync(fd, String(process.pid), 'utf-8');
+      } finally {
+        fs.closeSync(fd);
+      }
+      acquired = true;
+      break;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException)?.code;
+      if (code !== 'EEXIST') throw error;
+      try {
+        const stat = fs.statSync(INDEX_LOCK_PATH);
+        if (Date.now() - stat.mtimeMs > LOCK_STALE_MS) {
+          fs.unlinkSync(INDEX_LOCK_PATH);
+          continue;
+        }
+      } catch {
+        continue;
+      }
+      sleepSync(LOCK_RETRY_MS);
+    }
+  }
+  if (!acquired) {
+    throw new VoiceLibraryError(
+      503,
+      'VOICELIB_LOCK_TIMEOUT',
+      '音色库索引正被其它进程写入，获取锁超时',
+      '请稍后重试；若持续出现，请检查并移除 voicelib/voices.json.lock。',
+    );
+  }
+  try {
+    return fn();
+  } finally {
+    try {
+      fs.unlinkSync(INDEX_LOCK_PATH);
+    } catch {
+      // 锁已被清理
+    }
+  }
+}
+
 // --------------------------------------------------------------------------
 // 一次性迁移：trainer/.data → voicelib/
 // --------------------------------------------------------------------------
@@ -203,16 +302,35 @@ function migrateFromTrainerData(): void {
 // 索引读写（每次操作前重读，跨进程不脏）
 // --------------------------------------------------------------------------
 
-function readIndex(): VoiceRecord[] {
+function readIndex(options?: { strict?: boolean }): VoiceRecord[] {
+  const strict = options?.strict === true;
   migrateFromTrainerData();
   if (!isFile(INDEX_PATH)) return [];
   let raw: unknown;
-  try {
-    raw = JSON.parse(fs.readFileSync(INDEX_PATH, 'utf-8'));
-  } catch {
+  let parsedOk = false;
+  let lastError: unknown;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      raw = JSON.parse(fs.readFileSync(INDEX_PATH, 'utf-8'));
+      parsedOk = true;
+      break;
+    } catch (error) {
+      lastError = error;
+      if (attempt < 2) sleepSync(25);
+    }
+  }
+  if (!parsedOk || !Array.isArray(raw)) {
+    if (strict) {
+      const detail = lastError instanceof Error ? lastError.message : '索引根节点不是数组';
+      throw new VoiceLibraryError(
+        500,
+        'VOICELIB_INDEX_CORRUPT',
+        `音色库索引文件损坏或暂不可读（${detail}），已中止写入以防覆盖丢失`,
+        '请检查 voicelib/voices.json 是否为合法 JSON 后重试。',
+      );
+    }
     return [];
   }
-  if (!Array.isArray(raw)) return [];
   const items: VoiceRecord[] = [];
   for (const item of raw) {
     const record = item as Partial<VoiceRecord>;
@@ -280,9 +398,46 @@ function normalizeSpeakerEmbeds(raw: unknown[]): SpeakerEmbed[] {
 
 function writeIndex(items: VoiceRecord[]): void {
   fs.mkdirSync(AUDIO_DIR, { recursive: true });
-  const tmp = `${INDEX_PATH}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(items, null, 2), 'utf-8');
-  fs.renameSync(tmp, INDEX_PATH);
+  const tmp = path.join(VOICE_LIB_DIR, `voices.json.${process.pid}.${randomUUID().slice(0, 8)}.tmp`);
+  const payload = Buffer.from(JSON.stringify(items, null, 2), 'utf-8');
+  let fd: number | undefined;
+  try {
+    fd = fs.openSync(tmp, 'w');
+    fs.writeFileSync(fd, payload);
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+    fd = undefined;
+
+    let renamed = false;
+    let lastError: unknown;
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      try {
+        fs.renameSync(tmp, INDEX_PATH);
+        renamed = true;
+        break;
+      } catch (error) {
+        lastError = error;
+        const code = (error as NodeJS.ErrnoException)?.code;
+        if (code !== 'EPERM' && code !== 'EBUSY' && code !== 'EACCES') throw error;
+        sleepSync(25);
+      }
+    }
+    if (!renamed) throw lastError;
+  } catch (error) {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // 忽略关闭失败
+      }
+    }
+    try {
+      fs.unlinkSync(tmp);
+    } catch {
+      // 忽略临时文件清理失败
+    }
+    throw error;
+  }
 }
 
 function toView(record: VoiceRecord): VoiceView {
@@ -408,61 +563,70 @@ export function createVoice(input: CreateVoiceInput): VoiceView {
   }
   const id = newId();
   const audioPath = path.join(AUDIO_DIR, `${id}${suffix}`);
-  fs.mkdirSync(AUDIO_DIR, { recursive: true });
-  fs.writeFileSync(audioPath, content);
-
-  const items = readIndex();
-  const now = Date.now() / 1000;
-  const record: VoiceRecord = {
-    id,
-    name,
-    audio_path: audioPath,
-    prompt_text: (input.prompt_text ?? '').trim(),
-    prompt_lang: normalizePromptLang(input.prompt_lang),
-    note: input.note ?? '',
-    tags: input.tags ?? [],
-    origin: 'managed',
-    duration_s: input.duration_s ?? null,
-    sample_rate: input.sample_rate ?? null,
-    size_bytes: content.length,
-    created_at: now,
-    updated_at: now,
-  };
-  applyEngineTags(record, input.engine_tags);
-  items.push(record);
-  writeIndex(items);
-  return toView(record);
+  return withIndexLock(() => {
+    const items = readIndex({ strict: true });
+    fs.mkdirSync(AUDIO_DIR, { recursive: true });
+    fs.writeFileSync(audioPath, content);
+    try {
+      const now = Date.now() / 1000;
+      const record: VoiceRecord = {
+        id,
+        name,
+        audio_path: audioPath,
+        prompt_text: (input.prompt_text ?? '').trim(),
+        prompt_lang: normalizePromptLang(input.prompt_lang),
+        note: input.note ?? '',
+        tags: input.tags ?? [],
+        origin: 'managed',
+        duration_s: input.duration_s ?? null,
+        sample_rate: input.sample_rate ?? null,
+        size_bytes: content.length,
+        created_at: now,
+        updated_at: now,
+      };
+      applyEngineTags(record, input.engine_tags);
+      items.push(record);
+      writeIndex(items);
+      return toView(record);
+    } catch (error) {
+      try {
+        fs.unlinkSync(audioPath);
+      } catch {
+        // 忽略回滚清理失败
+      }
+      throw error;
+    }
+  });
 }
 
 /** 引用磁盘上已有的音频文件（不复制），与 trainer 的 /v1/voices/source 同语义 */
 export function createVoiceFromPath(input: CreateVoiceInput & { audio_path: string }): VoiceView {
   const name = (input.name ?? '').trim();
   if (!name) throw new VoiceLibraryError(400, 'VOICE_NAME_REQUIRED', '音色名称不能为空');
-  const source = input.audio_path.trim();
-  if (!source || !isFile(source)) {
-    throw new VoiceLibraryError(400, 'VOICE_PATH_MISSING', `指定的音频文件不存在：${source}`, '请填写本机绝对路径（相对路径不受支持）。');
-  }
-  const items = readIndex();
-  const now = Date.now() / 1000;
-  const record: VoiceRecord = {
-    id: newId(),
-    name,
-    audio_path: source,
-    prompt_text: (input.prompt_text ?? '').trim(),
-    prompt_lang: normalizePromptLang(input.prompt_lang),
-    note: input.note ?? '',
-    tags: input.tags ?? [],
-    origin: 'external',
-    duration_s: input.duration_s ?? null,
-    sample_rate: input.sample_rate ?? null,
-    size_bytes: fs.statSync(source).size,
-    created_at: now,
-    updated_at: now,
-  };
-  applyEngineTags(record, input.engine_tags);
-  items.push(record);
-  writeIndex(items);
-  return toView(record);
+  const source = validateExternalAudioPath(input.audio_path);
+  return withIndexLock(() => {
+    const items = readIndex({ strict: true });
+    const now = Date.now() / 1000;
+    const record: VoiceRecord = {
+      id: newId(),
+      name,
+      audio_path: source,
+      prompt_text: (input.prompt_text ?? '').trim(),
+      prompt_lang: normalizePromptLang(input.prompt_lang),
+      note: input.note ?? '',
+      tags: input.tags ?? [],
+      origin: 'external',
+      duration_s: input.duration_s ?? null,
+      sample_rate: input.sample_rate ?? null,
+      size_bytes: fs.statSync(source).size,
+      created_at: now,
+      updated_at: now,
+    };
+    applyEngineTags(record, input.engine_tags);
+    items.push(record);
+    writeIndex(items);
+    return toView(record);
+  });
 }
 
 export interface UpdateVoicePatch {
@@ -477,32 +641,35 @@ export interface UpdateVoicePatch {
 }
 
 export function updateVoice(id: string, patch: UpdateVoicePatch): VoiceView {
-  const items = readIndex();
-  const record = items.find((item) => item.id === id);
-  if (!record) {
-    throw new VoiceLibraryError(404, 'VOICE_NOT_FOUND', `音色不存在：${id}`, '它可能已被删除，请刷新列表。');
-  }
-  if (patch.name != null && patch.name.trim()) record.name = patch.name.trim();
-  if (patch.prompt_text != null) record.prompt_text = patch.prompt_text.trim();
-  if (patch.prompt_lang != null) record.prompt_lang = normalizePromptLang(patch.prompt_lang);
-  if (patch.note != null) record.note = patch.note;
-  if (patch.tags != null) record.tags = patch.tags;
-  if (patch.engine_tags != null) {
-    const tags = normalizeEngineTags(patch.engine_tags);
-    // 空数组 = 清空标注：**把键删掉**而不是留一个空数组（兼容铁律 1）
-    if (tags.length > 0) record.engine_tags = tags;
-    else delete record.engine_tags;
-  }
-  if (patch.audio_path != null) {
-    if (!isFile(patch.audio_path)) {
-      throw new VoiceLibraryError(400, 'VOICE_PATH_MISSING', `指定的音频文件不存在：${patch.audio_path}`);
+  return withIndexLock(() => {
+    const items = readIndex({ strict: true });
+    const record = items.find((item) => item.id === id);
+    if (!record) {
+      throw new VoiceLibraryError(404, 'VOICE_NOT_FOUND', `音色不存在：${id}`, '它可能已被删除，请刷新列表。');
     }
-    record.audio_path = patch.audio_path;
-    record.size_bytes = fs.statSync(patch.audio_path).size;
-  }
-  record.updated_at = Date.now() / 1000;
-  writeIndex(items);
-  return toView(record);
+    if (patch.name != null && patch.name.trim()) record.name = patch.name.trim();
+    if (patch.prompt_text != null) record.prompt_text = patch.prompt_text.trim();
+    if (patch.prompt_lang != null) record.prompt_lang = normalizePromptLang(patch.prompt_lang);
+    if (patch.note != null) record.note = patch.note;
+    if (patch.tags != null) record.tags = patch.tags;
+    if (patch.engine_tags != null) {
+      const tags = normalizeEngineTags(patch.engine_tags);
+      // 空数组 = 清空标注：**把键删掉**而不是留一个空数组（兼容铁律 1）
+      if (tags.length > 0) record.engine_tags = tags;
+      else delete record.engine_tags;
+    }
+    if (patch.audio_path != null) {
+      const validated = validateExternalAudioPath(patch.audio_path);
+      record.audio_path = validated;
+      record.size_bytes = fs.statSync(validated).size;
+      if (!isInsideAudioDir(validated)) {
+        record.origin = 'external';
+      }
+    }
+    record.updated_at = Date.now() / 1000;
+    writeIndex(items);
+    return toView(record);
+  });
 }
 
 // --------------------------------------------------------------------------
@@ -513,7 +680,7 @@ export function updateVoice(id: string, patch: UpdateVoicePatch): VoiceView {
 const MAX_REF_CLIPS = 24;
 
 function loadVoiceForEdit(id: string): { items: VoiceRecord[]; record: VoiceRecord } {
-  const items = readIndex();
+  const items = readIndex({ strict: true });
   const record = items.find((item) => item.id === id);
   if (!record) {
     throw new VoiceLibraryError(404, 'VOICE_NOT_FOUND', `音色不存在：${id}`, '它可能已被删除，请刷新列表。');
@@ -545,87 +712,101 @@ export function addRefClip(
     throw new VoiceLibraryError(400, 'REF_CLIP_FORMAT_UNSUPPORTED', `不支持的音频格式：${suffix}`,
       `可用格式：${[...ALLOWED_SUFFIXES].join('、')}`);
   }
-  const { items, record } = loadVoiceForEdit(id);
-  const clips = record.ref_clips ?? [];
-  if (clips.length >= MAX_REF_CLIPS) {
-    throw new VoiceLibraryError(400, 'REF_CLIP_LIMIT', `片段数量已达上限 ${MAX_REF_CLIPS} 个`,
-      '先删掉不用的片段再加；片段不是越多越好，官方建议合计 ~30 秒。');
-  }
-  const currentTotal = clips.reduce((sum, clip) => sum + (clip.dur_s ?? 0), 0);
-  const incoming = probe.duration_s ?? 0;
-  if (currentTotal + incoming > LONG_REF_MAX_SEC) {
-    throw new VoiceLibraryError(
-      400,
-      'REF_CLIP_TOTAL_TOO_LONG',
-      `加上这一片会达到 ${(currentTotal + incoming).toFixed(0)} 秒，超过上限 ${LONG_REF_MAX_SEC} 秒`,
-      `官方建议合计 ~${LONG_REF_SWEET_SPOT_SEC} 秒（再多收益很小）；请先删掉一些片段或改用更短的素材。`,
-    );
-  }
+  return withIndexLock(() => {
+    const { items, record } = loadVoiceForEdit(id);
+    const clips = record.ref_clips ?? [];
+    if (clips.length >= MAX_REF_CLIPS) {
+      throw new VoiceLibraryError(400, 'REF_CLIP_LIMIT', `片段数量已达上限 ${MAX_REF_CLIPS} 个`,
+        '先删掉不用的片段再加；片段不是越多越好，官方建议合计 ~30 秒。');
+    }
+    const currentTotal = clips.reduce((sum, clip) => sum + (clip.dur_s ?? 0), 0);
+    const incoming = probe.duration_s ?? 0;
+    if (currentTotal + incoming > LONG_REF_MAX_SEC) {
+      throw new VoiceLibraryError(
+        400,
+        'REF_CLIP_TOTAL_TOO_LONG',
+        `加上这一片会达到 ${(currentTotal + incoming).toFixed(0)} 秒，超过上限 ${LONG_REF_MAX_SEC} 秒`,
+        `官方建议合计 ~${LONG_REF_SWEET_SPOT_SEC} 秒（再多收益很小）；请先删掉一些片段或改用更短的素材。`,
+      );
+    }
 
-  // 文件名带 voice id 前缀：一眼能看出归属，删除音色时也好一起清理
-  let index = clips.length;
-  let target = path.join(AUDIO_DIR, `${record.id}.ref${index}${suffix}`);
-  while (isFile(target)) {
-    index += 1;
-    target = path.join(AUDIO_DIR, `${record.id}.ref${index}${suffix}`);
-  }
-  fs.mkdirSync(AUDIO_DIR, { recursive: true });
-  fs.writeFileSync(target, content);
-
-  const clip: RefClip = {
-    path: target,
-    dur_s: probe.duration_s ?? null,
-    sample_rate: probe.sample_rate ?? null,
-    added_at: Date.now() / 1000,
-  };
-  const text = (probe.text ?? '').trim();
-  if (text) clip.text = text;
-  record.ref_clips = [...clips, clip];
-  record.updated_at = Date.now() / 1000;
-  writeIndex(items);
-  return toView(record);
+    // 文件名带 voice id 前缀：一眼能看出归属，删除音色时也好一起清理
+    let index = clips.length;
+    let target = path.join(AUDIO_DIR, `${record.id}.ref${index}${suffix}`);
+    while (isFile(target)) {
+      index += 1;
+      target = path.join(AUDIO_DIR, `${record.id}.ref${index}${suffix}`);
+    }
+    fs.mkdirSync(AUDIO_DIR, { recursive: true });
+    fs.writeFileSync(target, content);
+    try {
+      const clip: RefClip = {
+        path: target,
+        dur_s: probe.duration_s ?? null,
+        sample_rate: probe.sample_rate ?? null,
+        added_at: Date.now() / 1000,
+      };
+      const text = (probe.text ?? '').trim();
+      if (text) clip.text = text;
+      record.ref_clips = [...clips, clip];
+      record.updated_at = Date.now() / 1000;
+      writeIndex(items);
+      return toView(record);
+    } catch (error) {
+      try {
+        fs.unlinkSync(target);
+      } catch {
+        // 忽略回滚清理失败
+      }
+      throw error;
+    }
+  });
 }
 
 /** 改某片的转写文本（按索引，避免让调用方传路径） */
 export function updateRefClip(id: string, index: number, patch: { text?: string }): VoiceView {
-  const { items, record } = loadVoiceForEdit(id);
-  const clips = record.ref_clips ?? [];
-  if (!Number.isInteger(index) || index < 0 || index >= clips.length) {
-    throw new VoiceLibraryError(404, 'REF_CLIP_NOT_FOUND', `片段序号越界：${index}（共 ${clips.length} 个）`);
-  }
-  const clip = clips[index];
-  if (patch.text != null) {
-    const text = patch.text.trim();
-    // 清空转写 = 把键删掉（与 engine_tags 同一处理，保持磁盘干净）
-    if (text) clip.text = text;
-    else delete clip.text;
-  }
-  record.updated_at = Date.now() / 1000;
-  writeIndex(items);
-  return toView(record);
+  return withIndexLock(() => {
+    const { items, record } = loadVoiceForEdit(id);
+    const clips = record.ref_clips ?? [];
+    if (!Number.isInteger(index) || index < 0 || index >= clips.length) {
+      throw new VoiceLibraryError(404, 'REF_CLIP_NOT_FOUND', `片段序号越界：${index}（共 ${clips.length} 个）`);
+    }
+    const clip = clips[index];
+    if (patch.text != null) {
+      const text = patch.text.trim();
+      // 清空转写 = 把键删掉（与 engine_tags 同一处理，保持磁盘干净）
+      if (text) clip.text = text;
+      else delete clip.text;
+    }
+    record.updated_at = Date.now() / 1000;
+    writeIndex(items);
+    return toView(record);
+  });
 }
 
 /** 删某片（同时删托管文件；外部路径只摘记录不动磁盘） */
 export function removeRefClip(id: string, index: number): VoiceView {
-  const { items, record } = loadVoiceForEdit(id);
-  const clips = record.ref_clips ?? [];
-  if (!Number.isInteger(index) || index < 0 || index >= clips.length) {
-    throw new VoiceLibraryError(404, 'REF_CLIP_NOT_FOUND', `片段序号越界：${index}（共 ${clips.length} 个）`);
-  }
-  const [removed] = clips.splice(index, 1);
-  if (clips.length > 0) record.ref_clips = clips;
-  else delete record.ref_clips;
-  record.updated_at = Date.now() / 1000;
-  writeIndex(items);
-  // 只删自己托管目录里的文件：用户通过 ref_path 引用的外部文件不碰
-  if (removed && isFile(removed.path) && path.dirname(removed.path) === AUDIO_DIR) {
-    try {
-      fs.unlinkSync(removed.path);
-    } catch {
-      // 删不掉不影响正确性
+  return withIndexLock(() => {
+    const { items, record } = loadVoiceForEdit(id);
+    const clips = record.ref_clips ?? [];
+    if (!Number.isInteger(index) || index < 0 || index >= clips.length) {
+      throw new VoiceLibraryError(404, 'REF_CLIP_NOT_FOUND', `片段序号越界：${index}（共 ${clips.length} 个）`);
     }
-  }
-  return toView(record);
+    const [removed] = clips.splice(index, 1);
+    if (clips.length > 0) record.ref_clips = clips;
+    else delete record.ref_clips;
+    record.updated_at = Date.now() / 1000;
+    writeIndex(items);
+    // 只删自己托管目录里的文件：用户通过 ref_path 引用的外部文件不碰
+    if (removed && isFile(removed.path) && isInsideAudioDir(removed.path)) {
+      try {
+        fs.unlinkSync(removed.path);
+      } catch {
+        // 删不掉不影响正确性
+      }
+    }
+    return toView(record);
+  });
 }
 
 /** 取某片的磁盘路径（试听用；越界或文件丢失都抛 404） */
@@ -662,58 +843,80 @@ export function replaceVoiceAudio(
   if (!ALLOWED_SUFFIXES.has(suffix)) {
     throw new VoiceLibraryError(400, 'VOICE_FORMAT_UNSUPPORTED', `不支持的音频格式：${suffix}`);
   }
-  const items = readIndex();
-  const record = items.find((item) => item.id === id);
-  if (!record) {
-    throw new VoiceLibraryError(404, 'VOICE_NOT_FOUND', `音色不存在：${id}`, '它可能已被删除，请刷新列表。');
-  }
-  const target = path.join(AUDIO_DIR, `${record.id}${suffix}`);
-  fs.mkdirSync(AUDIO_DIR, { recursive: true });
-  fs.writeFileSync(target, content);
-  const old = record.audio_path;
-  record.audio_path = target;
-  record.origin = 'managed';
-  record.duration_s = probe.duration_s ?? null;
-  record.sample_rate = probe.sample_rate ?? null;
-  record.size_bytes = content.length;
-  record.updated_at = Date.now() / 1000;
-  writeIndex(items);
-  // 旧的托管文件换名后就是垃圾（与 Python 侧 replace_audio 同规矩）
-  if (old && old !== target && isFile(old)) {
-    try {
-      fs.unlinkSync(old);
-    } catch {
-      // 删不掉不影响正确性
+  return withIndexLock(() => {
+    const items = readIndex({ strict: true });
+    const record = items.find((item) => item.id === id);
+    if (!record) {
+      throw new VoiceLibraryError(404, 'VOICE_NOT_FOUND', `音色不存在：${id}`, '它可能已被删除，请刷新列表。');
     }
-  }
-  return toView(record);
-}
-
-export function deleteVoice(id: string): void {
-  const items = readIndex();
-  const index = items.findIndex((item) => item.id === id);
-  if (index < 0) {
-    throw new VoiceLibraryError(404, 'VOICE_NOT_FOUND', `音色不存在：${id}`, '它可能已被删除，请刷新列表。');
-  }
-  const [record] = items.splice(index, 1);
-  writeIndex(items);
-  if (record.origin === 'managed' && isFile(record.audio_path)) {
+    const target = path.join(AUDIO_DIR, `${record.id}${suffix}`);
+    fs.mkdirSync(AUDIO_DIR, { recursive: true });
+    const old = record.audio_path;
+    const wasManaged = record.origin === 'managed';
+    fs.writeFileSync(target, content);
     try {
-      fs.unlinkSync(record.audio_path);
-    } catch {
-      // 删不掉不影响正确性
+      record.audio_path = target;
+      record.origin = 'managed';
+      record.duration_s = probe.duration_s ?? null;
+      record.sample_rate = probe.sample_rate ?? null;
+      record.size_bytes = content.length;
+      record.updated_at = Date.now() / 1000;
+      writeIndex(items);
+    } catch (error) {
+      if (!wasManaged || normalizePathForCompare(old) !== normalizePathForCompare(target)) {
+        try {
+          fs.unlinkSync(target);
+        } catch {
+          // 忽略回滚清理失败
+        }
+      }
+      throw error;
     }
-  }
-  // 日语长参考片段：只删自己托管目录里的（30-4）
-  for (const clip of record.ref_clips ?? []) {
-    if (isFile(clip.path) && path.dirname(clip.path) === AUDIO_DIR) {
+    // 仅清理原本由本库托管且确实落在 AUDIO_DIR 下的旧文件（绝不删外部引用原文件）
+    if (
+      wasManaged &&
+      old &&
+      normalizePathForCompare(old) !== normalizePathForCompare(target) &&
+      isInsideAudioDir(old) &&
+      isFile(old)
+    ) {
       try {
-        fs.unlinkSync(clip.path);
+        fs.unlinkSync(old);
       } catch {
         // 删不掉不影响正确性
       }
     }
-  }
+    return toView(record);
+  });
+}
+
+export function deleteVoice(id: string): void {
+  withIndexLock(() => {
+    const items = readIndex({ strict: true });
+    const index = items.findIndex((item) => item.id === id);
+    if (index < 0) {
+      throw new VoiceLibraryError(404, 'VOICE_NOT_FOUND', `音色不存在：${id}`, '它可能已被删除，请刷新列表。');
+    }
+    const [record] = items.splice(index, 1);
+    writeIndex(items);
+    if (record.origin === 'managed' && isInsideAudioDir(record.audio_path) && isFile(record.audio_path)) {
+      try {
+        fs.unlinkSync(record.audio_path);
+      } catch {
+        // 删不掉不影响正确性
+      }
+    }
+    // 日语长参考片段：只删自己托管目录里的（30-4）
+    for (const clip of record.ref_clips ?? []) {
+      if (isFile(clip.path) && isInsideAudioDir(clip.path)) {
+        try {
+          fs.unlinkSync(clip.path);
+        } catch {
+          // 删不掉不影响正确性
+        }
+      }
+    }
+  });
 }
 
 /** 存储位置摘要：给 /health 与设置页展示用 */

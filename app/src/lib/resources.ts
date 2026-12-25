@@ -13,6 +13,7 @@
  * - **内存**：网关 `/api/health` 的 `host`（Node 的 os.freemem）。
  */
 
+import { cosyvoiceApi } from '@/lib/cosyvoice';
 import { indexttsApi } from '@/lib/indextts';
 import { irodoriApi } from '@/lib/irodori';
 import { gsv5Api } from '@/lib/gsv5';
@@ -32,6 +33,8 @@ export type ResourceTask =
   | 'irodori-training'
   // GPT-SoVITS v5（36）：turbo 门槛 3072 为待实测保守值；dev 档 3584（见 gsv5/app/config.py）
   | 'gpt-sovits-v5'
+  // CosyVoice3（48）：估算 2.5~3.5GB，准入值 4096（见 cosyvoice/app/config.py）
+  | 'cosyvoice-tts'
   | 'sovits'
   | 'batch'
   | 'training'
@@ -42,12 +45,10 @@ export type ResourceTask =
 
 /** 前端兜底常量：服务端没给数时用（单位 MB，标注来源，别凭感觉改） */
 const FALLBACK_VRAM_MB: Record<ResourceTask, number> = {
-  // 实测：fp16 常驻 + 推理峰值约 4.9 GB（RTX 4060 Laptop 8 GB）
-  'netease-tts': 4915,
-  // R2T2 离线（transformers 后端，阶段 41）bf16 净占约 5.5 GB（坑 12 实测口径，
-  // 与准入 REQUIRED_VRAM_MB=6144 同源）；旧值 2865 是 vLLM gpu_util=0.35 的口径，
-  // 只在 WSL 流式部署时成立
-  'netease-asr': 5500,
+  // 与 netease/app/tts_engine.py::REQUIRED_VRAM_MB（默认 fp16）对齐
+  'netease-tts': 5120,
+  // R2T2 离线（transformers 后端，阶段 41）准入 REQUIRED_VRAM_MB=6144（阶段 49 GPU 峰值 6.1 GB）
+  'netease-asr': 6144,
   // 与 indextts/app/indextts_engine.py::REQUIRED_VRAM_MB 一致；
   // 阶段 26 实测加载后净占约 5.27 GB（空闲 5548 → 281 MB），旧兜底 3072 会把
   // 6 GB 级别的卡放进自由落体（加载成功但推理溢出共享内存假死）
@@ -60,6 +61,8 @@ const FALLBACK_VRAM_MB: Record<ResourceTask, number> = {
   // ← gsv5/app/config.py::REQUIRED_VRAM_MB['v5turbo']（坑 78：2776MB 空闲实测假死，
   // 3072 保守值不再可信，对齐 dev 档 3584）
   'gpt-sovits-v5': 3584,
+  // ← cosyvoice/app/config.py::REQUIRED_VRAM_MB（阶段 48 准入值）
+  'cosyvoice-tts': 4096,
   // 与 trainer ENGINES 表一致
   sovits: 3072,
   batch: 3072,
@@ -78,6 +81,7 @@ const FALLBACK_RAM_MB: Record<ResourceTask, number> = {
   'irodori-tts': 3072,
   'irodori-training': 4096,
   'gpt-sovits-v5': 2048,
+  'cosyvoice-tts': 3072,
   sovits: 2048,
   batch: 3072,
   training: 6144,
@@ -114,6 +118,8 @@ export interface ResourceSnapshot {
   indextts_required_mb: number | null;
   /** Irodori 的门槛（/health.configuration.required_vram_mb；int4 档） */
   irodori_required_mb: number | null;
+  /** CosyVoice3 的门槛（/health.configuration.required_vram_mb） */
+  cosyvoice_required_mb: number | null;
   /** 当前谁在占着本地引擎（null = 空闲） */
   active_engine: string | null;
   /** 各常驻引擎的加载状态（true = 已加载，其显存已计入「已用」） */
@@ -123,6 +129,7 @@ export interface ResourceSnapshot {
     'indextts-tts': boolean;
     'irodori-tts': boolean;
     'gpt-sovits-v5': boolean;
+    'cosyvoice-tts': boolean;
   };
   /** GPT-SoVITS 本地服务是否被启用（默认关闭；它占着显存时才有「关掉它」这一说） */
   sovits_enabled: boolean;
@@ -173,6 +180,7 @@ const LOWER_TIPS: Record<ResourceTask, string> = {
   'irodori-tts': '长文本交给服务端自己分段（它有护栏与自动降步）；步数档降到 20~40 也能跑，只是细节略糙。',
   'irodori-training': '把 batch 改成手动 1~2（自动探测会按空闲显存挑，但桌面占太多时它就挑不出来了），或先关掉占显存的程序再训。',
   'gpt-sovits-v5': '用 v5turbo 变体（4 步）替代 v5dev（32 步）；长文本交给服务端切分，一次别塞整篇。',
+  'cosyvoice-tts': '优先合成短句，先卸掉其它常驻模型；若桌面占用过高，先关浏览器硬件加速或其它 GPU 应用。',
   sovits: '切到更小的底模版本，或缩短单次合成文本（长文本会显著抬高显存峰值）。',
   batch: '减小并发条数 / 分段长度；批量任务逐条排队跑比一次铺开省显存。',
   training: '降 batch size、缩短单段音频上限（>15 秒的先切分），或改用更小的底模。',
@@ -187,7 +195,7 @@ const UPGRADE_TIP =
 
 /** 采一次资源快照：各来源并发，任一失败都降级而不是整体失败 */
 export async function fetchResourceSnapshot(): Promise<ResourceSnapshot> {
-  const [health, engines, netease, indextts, indexttsCatalog, irodori, gsv5, sovitsHealth, vc, svc] =
+  const [health, engines, netease, indextts, indexttsCatalog, irodori, gsv5, cosyvoice, sovitsHealth, vc, svc] =
     await Promise.all([
       api.health().catch(() => null),
       sovitsApi.engines().catch(() => null),
@@ -196,6 +204,7 @@ export async function fetchResourceSnapshot(): Promise<ResourceSnapshot> {
       indexttsApi.catalog().catch(() => null),
       irodoriApi.health().catch(() => null),
       gsv5Api.health().catch(() => null),
+      cosyvoiceApi.health().catch(() => null),
       sovitsApi.health().catch(() => null),
       vcApi.pipeline().catch(() => null),
       svcApi.pipeline().catch(() => null),
@@ -206,9 +215,9 @@ export async function fetchResourceSnapshot(): Promise<ResourceSnapshot> {
     engineRequired[engine.name] = engine.required_mb;
   }
 
-  // 显存余量：netease / indextts / irodori 都是 nvidia-smi 口径（跨进程真实值，见 HANDOFF 坑 17），
+  // 显存余量：netease / indextts / irodori / cosyvoice 都是 nvidia-smi 口径（跨进程真实值，见 HANDOFF 坑 17），
   // 谁活着用谁的；都不可用才退回 trainer 的 torch 口径（WDDM 下会虚高）
-  const smiVram = irodori?.vram ?? indextts?.vram ?? netease?.vram ?? null;
+  const smiVram = cosyvoice?.vram ?? irodori?.vram ?? indextts?.vram ?? netease?.vram ?? null;
   const vram_free = smiVram?.free_mb ?? engines?.free_vram_mb ?? null;
   const vram_total = smiVram?.total_mb ?? null;
   const source: ResourceSnapshot['vram_source'] = smiVram
@@ -229,11 +238,15 @@ export async function fetchResourceSnapshot(): Promise<ResourceSnapshot> {
     netease_tts_required_mb: netease?.configuration?.tts_required_vram_mb ?? null,
     indextts_required_mb: indexttsCatalog?.required_vram_mb ?? null,
     irodori_required_mb: irodori?.configuration?.required_vram_mb ?? null,
+    cosyvoice_required_mb: cosyvoice?.configuration?.required_vram_mb ?? null,
     active_engine: engines?.active ?? null,
-    // 三个常驻引擎的加载态来自各自 /health（字段名各不相同，别想当然）：
+    // 各常驻引擎的加载态来自各自 /health（字段名各不相同，别想当然）：
     //   * 网易 TTS  —— `engines.confucius_tts.loaded`
     //   * 网易 ASR  —— `engines.r2t2.model_loaded`（worker 子进程里的模型）
     //   * IndexTTS  —— `engine.loaded`
+    //   * Irodori   —— `loaded`
+    //   * GSV5      —— `engine.loaded`
+    //   * CosyVoice —— `loaded`
     // 任一服务没起就视为未加载 —— 未加载时显存肯定不在账上，
     // 这个方向的误判只会让门槛更严格，是安全的。
     loaded_engines: {
@@ -242,6 +255,7 @@ export async function fetchResourceSnapshot(): Promise<ResourceSnapshot> {
       'indextts-tts': indextts?.engine?.loaded === true,
       'irodori-tts': irodori?.loaded === true,
       'gpt-sovits-v5': gsv5?.engine?.loaded === true,
+      'cosyvoice-tts': cosyvoice?.loaded === true,
     },
     sovits_enabled: (health as HealthInfo | null)?.sovits?.enabled === true || engines != null,
     // `active` 只是引擎锁（任务持有期间），模型在两次任务之间仍可能常驻；
@@ -267,6 +281,7 @@ function isEngineLoaded(task: ResourceTask, snapshot: ResourceSnapshot): boolean
   if (task === 'indextts-tts') return snapshot.loaded_engines['indextts-tts'];
   if (task === 'irodori-tts') return snapshot.loaded_engines['irodori-tts'];
   if (task === 'gpt-sovits-v5') return snapshot.loaded_engines['gpt-sovits-v5'];
+  if (task === 'cosyvoice-tts') return snapshot.loaded_engines['cosyvoice-tts'];
   // 批量与单条都走 GPU 上的 GPT-SoVITS 管线；已加载时不能再扣一次门槛
   if (task === 'sovits' || task === 'batch') return snapshot.sovits_loaded;
   // RVC / DDSP-SVC 有自己的管线状态；active 锁释放后模型仍常驻，不能只看 active
@@ -281,10 +296,11 @@ function vramNeed(task: ResourceTask, snapshot: ResourceSnapshot): number {
   if (task === 'netease-tts') return snapshot.netease_tts_required_mb ?? FALLBACK_VRAM_MB[task];
   if (task === 'indextts-tts') return snapshot.indextts_required_mb ?? FALLBACK_VRAM_MB[task];
   if (task === 'irodori-tts') return snapshot.irodori_required_mb ?? FALLBACK_VRAM_MB[task];
+  if (task === 'cosyvoice-tts') return snapshot.cosyvoice_required_mb ?? FALLBACK_VRAM_MB[task];
   // gpt-sovits-v5：门槛随变体（turbo/dev）而变，但已加载时 estimateTask 直接判 ok
   // 不做减法，未加载时拿不到「用户会选哪个变体」——兜底常量就是答案（与 gsv5 config 同源）
   if (task === 'gpt-sovits-v5') return FALLBACK_VRAM_MB[task];
-  const engineName = task === 'training' ? 'train' : task;
+  const engineName = task === 'training' ? 'train' : task === 'batch' ? 'sovits' : task;
   return snapshot.engine_required_mb[engineName] ?? FALLBACK_VRAM_MB[task];
 }
 
@@ -386,14 +402,32 @@ export async function killGpuProcess(pid: number): Promise<{ message: string; hi
   return { message: payload.message ?? '已停止', hint: payload.hint };
 }
 
-/** 释放常驻显存：三个自有服务的模型都试，失败不影响另一个 */
+/** 释放常驻显存：所有自有服务的模型都试，失败不影响另一个 */
 export async function releaseVram(handlers: {
-  neteaseTtsLoaded: boolean;
-  neteaseAsrLoaded: boolean;
+  neteaseTtsLoaded?: boolean;
+  neteaseAsrLoaded?: boolean;
   indexttsLoaded?: boolean;
   irodoriLoaded?: boolean;
+  gsv5Loaded?: boolean;
+  cosyvoiceLoaded?: boolean;
 }): Promise<string[]> {
   const done: string[] = [];
+  if (handlers.cosyvoiceLoaded) {
+    try {
+      await cosyvoiceApi.unload();
+      done.push('CosyVoice3 引擎已卸载');
+    } catch {
+      // 卸载失败不该挡住其它路
+    }
+  }
+  if (handlers.gsv5Loaded) {
+    try {
+      await gsv5Api.unload();
+      done.push('GPT-SoVITS v5 引擎已卸载');
+    } catch {
+      // 卸载失败不该挡住其它路
+    }
+  }
   if (handlers.irodoriLoaded) {
     try {
       await irodoriApi.unload();
@@ -441,6 +475,7 @@ export const RESOURCE_TASK_LABEL: Record<ResourceTask, string> = {
   'indextts-tts': 'IndexTTS 零样本合成',
   'irodori-tts': 'Irodori 日语合成',
   'gpt-sovits-v5': 'GPT-SoVITS v5 合成',
+  'cosyvoice-tts': 'CosyVoice3 合成',
   'irodori-training': 'Irodori 音色固化训练',
   sovits: 'GPT-SoVITS 推理',
   batch: '批量合成',

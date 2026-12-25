@@ -50,6 +50,8 @@ export function useIrodoriJob(jobId: string | null, pollMs = 1500): UseIrodoriJo
     }
     let stopped = false;
     let timer: number | undefined;
+    // ETA 每秒重算一次（进度没变也要走时间）；到达终态立即清理，避免空转
+    const clock = window.setInterval(() => setTick((value) => value + 1), 1000);
 
     const poll = async () => {
       try {
@@ -57,7 +59,11 @@ export function useIrodoriJob(jobId: string | null, pollMs = 1500): UseIrodoriJo
         if (stopped) return;
         setJob(next);
         setError(null);
-        if (TERMINAL.has(next.state)) return; // 终态：停
+        if (TERMINAL.has(next.state)) {
+          stopped = true;
+          window.clearInterval(clock);
+          return;
+        }
       } catch (cause) {
         if (!stopped) setError(cause instanceof Error ? cause.message : String(cause));
       }
@@ -65,8 +71,6 @@ export function useIrodoriJob(jobId: string | null, pollMs = 1500): UseIrodoriJo
     };
 
     void poll();
-    // ETA 每秒重算一次（进度没变也要走时间）
-    const clock = window.setInterval(() => setTick((value) => value + 1), 1000);
     return () => {
       stopped = true;
       if (timer) window.clearTimeout(timer);

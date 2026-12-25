@@ -211,10 +211,9 @@ class Context:
         self.pipeline.unload()
         try:
             self.engines.acquire("train", reason="GPT-SoVITS 训练")
-        except AdmissionError:
-            # 训练是最高优先级：即便准入判断保守地拒绝了，也要把位置占住
-            self.engines.release("train")
-            self.engines.acquire("train", reason="GPT-SoVITS 训练")
+        except Exception:
+            self.pipeline.set_training_active(False)
+            raise
 
     def _end_training(self) -> None:
         self.pipeline.set_training_active(False)
@@ -511,7 +510,19 @@ def _register_pipeline(app: FastAPI, ctx: Context) -> None:
 
     @app.post("/v1/pipeline/warmup", tags=["pipeline"])
     def warmup(blocking: bool = False) -> Any:
-        ctx.pipeline.warmup(blocking=blocking)
+        handle = ctx.engines.acquire(
+            "sovits",
+            reason="预热 GPT-SoVITS",
+            keep_resident=True,
+            already_loaded=bool(ctx.pipeline.state.loaded),
+        )
+        try:
+            ctx.pipeline.warmup(blocking=blocking)
+        except Exception:
+            handle.release(unload=True)
+            raise
+        finally:
+            handle.release()
         return MessageResponse(
             message="已在后台开始加载模型" if not blocking else "模型已加载",
             data=ctx.pipeline.status(),
@@ -519,7 +530,7 @@ def _register_pipeline(app: FastAPI, ctx: Context) -> None:
 
     @app.post("/v1/pipeline/unload", tags=["pipeline"])
     def unload() -> Any:
-        ctx.pipeline.unload()
+        ctx.engines.release("sovits", unload=True)
         return MessageResponse(message="已释放模型，显存已归还系统")
 
     @app.post("/v1/pipeline/stop", tags=["pipeline"])
@@ -591,7 +602,19 @@ def _register_pipeline(app: FastAPI, ctx: Context) -> None:
             sovits=payload.sovits,
         )
         if payload.eager:
-            ctx.pipeline.warmup(blocking=True)
+            handle = ctx.engines.acquire(
+                "sovits",
+                reason="加载 GPT-SoVITS 权重",
+                keep_resident=True,
+                already_loaded=bool(ctx.pipeline.state.loaded),
+            )
+            try:
+                ctx.pipeline.warmup(blocking=True)
+            except Exception:
+                handle.release(unload=True)
+                raise
+            finally:
+                handle.release()
             status = ctx.pipeline.status()
         return {"ok": True, "pipeline": status}
 
@@ -702,7 +725,16 @@ def _register_tts(app: FastAPI, ctx: Context) -> None:
     @app.post("/v1/tts", tags=["tts"])
     def synthesize(payload: TTSRequest) -> Any:
         raw = _dump(payload)
-        outcome = ctx.engine.synthesize_to_file(raw)
+        handle = ctx.engines.acquire(
+            "sovits",
+            reason="GPT-SoVITS 合成",
+            keep_resident=True,
+            already_loaded=bool(ctx.pipeline.state.loaded),
+        )
+        try:
+            outcome = ctx.engine.synthesize_to_file(raw)
+        finally:
+            handle.release()
         return {"ok": True, **outcome.to_payload(inline_base64=bool(raw.get("inline_base64")))}
 
     @app.post("/v1/text/split", tags=["tts"])
@@ -718,69 +750,78 @@ def _register_tts(app: FastAPI, ctx: Context) -> None:
         客户端可以边收边播；`done` 事件携带拼装后的完整 WAV 地址，便于落库与下载。
         """
         raw = _dump(payload)
+        handle = ctx.engines.acquire(
+            "sovits",
+            reason="GPT-SoVITS 流式合成",
+            keep_resident=True,
+            already_loaded=bool(ctx.pipeline.state.loaded),
+        )
 
         def events() -> Iterator[bytes]:
             started = time.monotonic()
             chunks: List[Any] = []
             merged: Any = None
             sample_rate = 0
-            yield _line({"type": "start", "text": raw.get("text"), "version": ctx.pipeline.version})
             try:
-                for index, (rate, chunk) in enumerate(ctx.engine.stream(raw)):
-                    sample_rate = int(rate or sample_rate)
-                    if index == 0:
-                        yield _line({"type": "meta", "sample_rate": sample_rate})
-                    chunks.append(chunk)
+                yield _line({"type": "start", "text": raw.get("text"), "version": ctx.pipeline.version})
+                try:
+                    for index, (rate, chunk) in enumerate(ctx.engine.stream(raw)):
+                        sample_rate = int(rate or sample_rate)
+                        if index == 0:
+                            yield _line({"type": "meta", "sample_rate": sample_rate})
+                        chunks.append(chunk)
+                        yield _line(
+                            {
+                                "type": "chunk",
+                                "index": index,
+                                "sample_rate": sample_rate,
+                                "audio": base64.b64encode(chunk.tobytes()).decode("ascii"),
+                                "samples": int(len(chunk)),
+                            }
+                        )
+                except SovitsError as exc:
+                    yield _line({"type": "error", "error": exc.to_dict()})
+                    return
+                except Exception as exc:  # noqa: BLE001
                     yield _line(
                         {
-                            "type": "chunk",
-                            "index": index,
-                            "sample_rate": sample_rate,
-                            "audio": base64.b64encode(chunk.tobytes()).decode("ascii"),
-                            "samples": int(len(chunk)),
+                            "type": "error",
+                            "error": {
+                                "code": "STREAM_FAILED",
+                                "message": "%s: %s" % (type(exc).__name__, exc),
+                                "retryable": True,
+                            },
                         }
                     )
-            except SovitsError as exc:
-                yield _line({"type": "error", "error": exc.to_dict()})
-                return
-            except Exception as exc:  # noqa: BLE001
+                    return
+
+                # 拼装完整音频并落盘：流式只解决「听到得快」，最终仍需要一个可下载的成品
+                url = None
+                duration = 0.0
+                if chunks and sample_rate:
+                    import numpy as np  # noqa: PLC0415
+
+                    from .sovits import synth as synth_module  # noqa: PLC0415
+
+                    merged = np.concatenate(chunks)
+                    duration = round(len(merged) / float(sample_rate), 3)
+                    data = synth_module.to_wav_bytes(sample_rate, merged)
+                    target = ctx.settings.outputs_dir / ("%s.wav" % uuid.uuid4().hex[:12])
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_bytes(data)
+                    url = ctx.engine.url_for(target)
+
                 yield _line(
                     {
-                        "type": "error",
-                        "error": {
-                            "code": "STREAM_FAILED",
-                            "message": "%s: %s" % (type(exc).__name__, exc),
-                            "retryable": True,
-                        },
+                        "type": "done",
+                        "audio_url": url,
+                        "sample_rate": sample_rate,
+                        "duration_s": duration,
+                        "elapsed_ms": int((time.monotonic() - started) * 1000),
                     }
                 )
-                return
-
-            # 拼装完整音频并落盘：流式只解决「听到得快」，最终仍需要一个可下载的成品
-            url = None
-            duration = 0.0
-            if chunks and sample_rate:
-                import numpy as np  # noqa: PLC0415
-
-                from .sovits import synth as synth_module  # noqa: PLC0415
-
-                merged = np.concatenate(chunks)
-                duration = round(len(merged) / float(sample_rate), 3)
-                data = synth_module.to_wav_bytes(sample_rate, merged)
-                target = ctx.settings.outputs_dir / ("%s.wav" % uuid.uuid4().hex[:12])
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_bytes(data)
-                url = ctx.engine.url_for(target)
-
-            yield _line(
-                {
-                    "type": "done",
-                    "audio_url": url,
-                    "sample_rate": sample_rate,
-                    "duration_s": duration,
-                    "elapsed_ms": int((time.monotonic() - started) * 1000),
-                }
-            )
+            finally:
+                handle.release()
 
         return StreamingResponse(events(), media_type="application/x-ndjson")
 
@@ -993,6 +1034,17 @@ def _register_annotations(app: FastAPI, ctx: Context) -> None:
             )
         return annotations.resolve_list_path(raw, Path(ctx.settings.data_dir))
 
+    @app.get("/v1/annotations/audio", tags=["train"])
+    def get_annotation_audio(path: str, request: Request) -> Any:
+        """回放清单里某条对应的音频（必须在 /{job_id} 之前注册，否则被动态路由遮蔽）。"""
+        target = annotations.resolve_list_path(path, Path(ctx.settings.data_dir), "音频")
+        if not target.is_file():
+            raise NotFoundError(
+                "音频文件不存在：%s" % target.name,
+                hint="原始音频可能被清理或移动了，这条标注建议直接丢弃。",
+            )
+        return serve_file_with_range(request, target)
+
     @app.get("/v1/annotations/{job_id}", tags=["train"])
     def list_annotations(job_id: str) -> Any:
         path = _list_file_of(job_id)
@@ -1049,22 +1101,6 @@ def _register_annotations(app: FastAPI, ctx: Context) -> None:
             "dropped": dropped,
             "message": "已保存 %d 条%s" % (len(kept), ("，丢弃 %d 条" % dropped) if dropped else ""),
         }
-
-    @app.get("/v1/annotations/audio", tags=["train"])
-    def get_annotation_audio(path: str, request: Request) -> Any:
-        """回放清单里某条对应的音频。
-
-        清单存的是绝对路径，而它可能来自用户（`list_file`），
-        所以必须校验落在项目数据目录内 —— 否则一个带 `..` 的路径
-        就能把整块磁盘读出来。
-        """
-        target = annotations.resolve_list_path(path, Path(ctx.settings.data_dir), "音频")
-        if not target.is_file():
-            raise NotFoundError(
-                "音频文件不存在：%s" % target.name,
-                hint="原始音频可能被清理或移动了，这条标注建议直接丢弃。",
-            )
-        return serve_file_with_range(request, target)
 
 
 # --------------------------------------------------------------------------
@@ -1150,6 +1186,39 @@ def _register_errors(app: FastAPI, ctx: Context) -> None:
 
     @app.exception_handler(_VcError)
     async def _vc_error(_: Request, exc: _VcError) -> JSONResponse:
+        return JSONResponse(
+            status_code=400,
+            content={
+                "ok": False,
+                "error": {
+                    "code": exc.code,
+                    "message": exc.message,
+                    "hint": exc.hint,
+                    "retryable": False,
+                },
+            },
+        )
+
+    from .audio.uvr5 import SeparationError as _SeparationError  # noqa: PLC0415
+    from .svc.cover import CoverError as _CoverError  # noqa: PLC0415
+
+    @app.exception_handler(_SeparationError)
+    async def _separation_error(_: Request, exc: _SeparationError) -> JSONResponse:
+        return JSONResponse(
+            status_code=400,
+            content={
+                "ok": False,
+                "error": {
+                    "code": exc.code,
+                    "message": exc.message,
+                    "hint": exc.hint,
+                    "retryable": False,
+                },
+            },
+        )
+
+    @app.exception_handler(_CoverError)
+    async def _cover_error(_: Request, exc: _CoverError) -> JSONResponse:
         return JSONResponse(
             status_code=400,
             content={
@@ -1285,15 +1354,24 @@ def register_runners(ctx: Context) -> None:
         def log(message: str, level: str = "info") -> None:
             ctx.store.log(job, message, level)
 
-        outcome = await asyncio.to_thread(
-            ctx.batch.run,
-            job.request,
-            job.id,
-            workdir,
-            progress,
-            lambda: cancel_event.is_set(),
-            log,
+        handle = ctx.engines.acquire(
+            "sovits",
+            reason="GPT-SoVITS 批量合成",
+            keep_resident=True,
+            already_loaded=bool(ctx.pipeline.state.loaded),
         )
+        try:
+            outcome = await asyncio.to_thread(
+                ctx.batch.run,
+                job.request,
+                job.id,
+                workdir,
+                progress,
+                lambda: cancel_event.is_set(),
+                log,
+            )
+        finally:
+            handle.release()
         payload = outcome.to_dict()
         payload["job_id"] = job.id
         payload["workdir"] = str(workdir)

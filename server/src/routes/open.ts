@@ -320,10 +320,10 @@ async function dispatchSpeech(
 
   if (spec.runtime === 'irodori') {
     const payload: Record<string, unknown> = { text };
-    if (reference.voiceId) payload.ref_voice = reference.voiceId;
-    else payload.ref_path = reference.path;
     const speakerId = pstr(params, 'speaker_id');
     if (speakerId) payload.speaker_id = speakerId;
+    else if (reference.voiceId) payload.ref_voice = reference.voiceId;
+    else if (reference.path) payload.ref_path = reference.path;
     const caption = pstr(params, 'caption');
     if (caption) payload.caption = caption;
     const numSteps = pnum(params, 'num_steps');
@@ -394,6 +394,15 @@ function pickDefined(data: Record<string, unknown>, keys: string[]): Record<stri
   return out;
 }
 
+async function maybeFocus(body: Params, spec: CapabilitySpec): Promise<Record<string, unknown> | undefined> {
+  if (body.focus === true && spec.arbiter_engine) {
+    const report = await resourceArbiter.focus(spec.arbiter_engine, 3600);
+    logger.info('能力网关：外部调用前已仲裁让位', { capability: spec.id, released: report.released.length });
+    return { engine: report.engine, released: report.released, failed: report.failed };
+  }
+  return undefined;
+}
+
 openRouter.post('/v1/audio/speech', synthLimiter, async (req, res, next) => {
   try {
     const body = (req.body ?? {}) as Params;
@@ -406,15 +415,14 @@ openRouter.post('/v1/audio/speech', synthLimiter, async (req, res, next) => {
     const format = body.format === 'json' ? 'json' : 'wav';
     const timeoutMs = clampTimeout(body.timeout_ms);
 
-    let arbiterNote: Record<string, unknown> | undefined;
-    if (body.focus === true && spec.arbiter_engine) {
-      const report = await resourceArbiter.focus(spec.arbiter_engine, 3600);
-      arbiterNote = { engine: report.engine, released: report.released, failed: report.failed };
-      logger.info('能力网关：外部调用前已仲裁让位', { capability: spec.id, released: report.released.length });
-    }
+    const arbiterNote = await maybeFocus(body, spec);
 
-    // mimo 的 preset 模式不需要参考音频；其余 TTS 必须给 voice_id 或 ref_path
-    const reference = spec.id === 'mimo'
+    // mimo 的 preset 模式不需要参考音频；irodori 使用 speaker_id 时同样不需要参考音频；
+    // 其余 TTS 必须给 voice_id 或 ref_path。
+    const skipRef =
+      spec.id === 'mimo' ||
+      (spec.runtime === 'irodori' && Boolean(pstr(params, 'speaker_id')) && !body.voice_id && !body.ref_path);
+    const reference = skipRef
       ? { path: '', voiceId: typeof body.voice_id === 'string' ? body.voice_id.trim() : undefined }
       : resolveReference(spec, body);
 
@@ -472,6 +480,7 @@ openRouter.post('/v1/audio/transcriptions', synthLimiter, async (req, res, next)
     }
     const timeoutMs = clampTimeout(body.timeout_ms);
     const language = typeof body.language === 'string' ? body.language : '';
+    const arbiterNote = await maybeFocus(body, spec);
 
     let result;
     if (spec.runtime === 'sovits') {
@@ -518,6 +527,7 @@ openRouter.post('/v1/audio/transcriptions', synthLimiter, async (req, res, next)
       segments: data.segments ?? null,
       timestamps: data.timestamps ?? null,
       warning: data.warning ?? null,
+      ...(arbiterNote ? { arbiter: arbiterNote } : {}),
     });
   } catch (error) {
     if (!handleFailure(res, error)) next(error);
@@ -610,6 +620,7 @@ function registerConvertEndpoint(path: string, kinds: CapabilityKind[], label: s
         throw new AppError(400, 'INVALID_REQUEST', '缺少待处理音频：audio_path（服务端绝对路径）或 voice_id（音色库）');
       }
       const timeoutMs = clampTimeout(body.timeout_ms);
+      const arbiterNote = await maybeFocus(body, spec);
       const { data, outputFile } = await dispatchConvert(spec, params, audioPath, timeoutMs);
       if (data.__failure) {
         res.status(Number(data.__status)).json(data.__failure);
@@ -623,7 +634,13 @@ function registerConvertEndpoint(path: string, kinds: CapabilityKind[], label: s
         res.status(200).type('audio/wav').set('X-Open-Capability', spec.id).send(fs.readFileSync(outputFile));
         return;
       }
-      sendJson(res, { model: spec.id, runtime: spec.runtime, output_file: outputFile, result: data });
+      sendJson(res, {
+        model: spec.id,
+        runtime: spec.runtime,
+        output_file: outputFile,
+        result: data,
+        ...(arbiterNote ? { arbiter: arbiterNote } : {}),
+      });
     } catch (error) {
       if (!handleFailure(res, error)) next(error);
     }
@@ -674,10 +691,11 @@ async function collectRuntimeStatus(): Promise<Record<string, RuntimeStatus>> {
     gsv5Summary(),
     cosyvoiceSummary(),
   ]);
-  const [sovitsEngines, asrCatalog, neteaseHealth, indexttsHealth, indexttsCatalog, irodoriHealth, gsv5Health, gsv5Catalog, cosyvoiceHealth] =
+  const [sovitsEngines, asrCatalog, sovitsHealth, neteaseHealth, indexttsHealth, indexttsCatalog, irodoriHealth, gsv5Health, gsv5Catalog, cosyvoiceHealth] =
     await Promise.all([
       requestUpstream(baseUrlOf('sovits'), 'sovits', { method: 'GET', path: '/v1/engines', timeoutMs: 5_000 }).catch(() => null),
       requestUpstream(baseUrlOf('sovits'), 'sovits', { method: 'GET', path: '/v1/asr/readiness', timeoutMs: 5_000 }).catch(() => null),
+      fetchHealth(baseUrlOf('sovits'), 'sovits'),
       fetchHealth(baseUrlOf('netease'), 'netease'),
       fetchHealth(baseUrlOf('indextts'), 'indextts'),
       requestUpstream(baseUrlOf('indextts'), 'indextts', { method: 'GET', path: '/v1/catalog', timeoutMs: 5_000 }).catch(() => null),
@@ -689,9 +707,13 @@ async function collectRuntimeStatus(): Promise<Record<string, RuntimeStatus>> {
 
   const pickNum = (value: unknown): number | null => (typeof value === 'number' ? value : null);
 
-  // sovits：active 引擎名 → 能力 kind；required_mb 表
+  // sovits：同时参考 /v1/engines 的 resident/active 与 /health.pipeline.loaded（返回真实 boolean）
   const sovitsEnginesData = sovitsEngines && sovitsEngines.ok ? (sovitsEngines.data as Params) : null;
   const sovitsActive = sovitsEnginesData ? String(sovitsEnginesData.active ?? '') : '';
+  const sovitsResident = sovitsEnginesData ? String(sovitsEnginesData.resident ?? '') : '';
+  const sovitsPipelineLoaded = sovitsHealth
+    ? Boolean(((sovitsHealth.pipeline as Params | undefined)?.loaded) === true)
+    : false;
   const sovitsRequired: Record<string, number> = {};
   if (sovitsEnginesData) {
     for (const engine of (sovitsEnginesData.engines as Params[] | undefined) ?? []) {
@@ -720,11 +742,11 @@ async function collectRuntimeStatus(): Promise<Record<string, RuntimeStatus>> {
       reachable: Boolean((sovits as Params).reachable),
       enabled: typeof (sovits as Params).enabled === 'boolean' ? (sovits.enabled as boolean) : null,
       loadedByKind: {
-        tts: sovitsActive === 'sovits' || null,
-        asr: sovitsActive === 'asr' || null,
-        vc: sovitsActive === 'rvc' || null,
-        svc: sovitsActive === 'svc' || null,
-        separation: sovitsActive === 'uvr5' || null,
+        tts: sovitsEnginesData ? (sovitsPipelineLoaded || sovitsResident === 'sovits' || sovitsActive === 'sovits') : null,
+        asr: sovitsEnginesData ? (sovitsResident === 'asr' || sovitsActive === 'asr') : null,
+        vc: sovitsEnginesData ? (sovitsResident === 'rvc' || sovitsActive === 'rvc') : null,
+        svc: sovitsEnginesData ? (sovitsResident === 'svc' || sovitsActive === 'svc') : null,
+        separation: sovitsEnginesData ? (sovitsActive === 'uvr5') : null,
       },
       vram: {
         free_mb: pickNum(sovitsEnginesData?.free_vram_mb),
@@ -786,7 +808,13 @@ async function collectRuntimeStatus(): Promise<Record<string, RuntimeStatus>> {
       loadedByKind: {
         tts: gsv5Health ? gsv5Health.loaded === true : null,
       },
-      vram: { free_mb: null, total_mb: null },
+      vram: {
+        free_mb: gsv5Health
+          ? pickNum((gsv5Health.vram as Params | undefined)?.free_mb) ??
+            pickNum((gsv5Health.engine as Params | undefined)?.vram_free_mb)
+          : null,
+        total_mb: gsv5Health ? pickNum((gsv5Health.vram as Params | undefined)?.total_mb) : null,
+      },
       vramRequired: {
         tts: gsv5Variants.length
           ? pickNum(gsv5Variants.find((variant) => variant.id === 'v5turbo')?.required_vram_mb) ?? null
@@ -821,46 +849,64 @@ async function collectRuntimeStatus(): Promise<Record<string, RuntimeStatus>> {
 }
 
 /** GET /api/capabilities：能力发现（挂载在 /api 下，见 routes/index.ts） */
-export async function capabilitiesHandler(_req: import('express').Request, res: import('express').Response): Promise<void> {
-  const status = await collectRuntimeStatus();
-  const capabilities = CAPABILITIES.map((spec) => {
-    const runtimeStatus = status[spec.runtime];
-    const loaded =
-      spec.kind in runtimeStatus.loadedByKind ? runtimeStatus.loadedByKind[spec.kind] : null;
-    const availability = capabilityAvailability(
-      spec,
-      runtimeStatus.reachable,
-      runtimeStatus.asrModels,
-      capabilityFallbackVram(spec, runtimeStatus),
-      spec.runtime === 'mimo' ? Boolean(config.mimoApiKey) : undefined,
-    );
-    return {
-      id: spec.id,
-      label: spec.label,
-      kind: spec.kind,
-      runtime: spec.runtime,
-      aliases: spec.aliases,
-      reference: spec.ref,
-      audio_input_param: spec.audio_input_param,
-      fixed_params: spec.fixed_params,
-      extra_params: spec.extra_params,
-      endpoint: `POST /api/open/${spec.kind === 'tts' ? 'v1/audio/speech' : spec.kind === 'asr' ? 'v1/audio/transcriptions' : spec.kind === 'vc' ? 'v1/audio/convert' : spec.kind === 'svc' ? 'v1/audio/singing-convert' : 'v1/audio/separate'}`,
-      available: availability.available,
-      loaded: loaded ?? null,
-      weights_ready: availability.weights_ready,
-      weights_source: availability.weights_source,
-      runtime_ready: availability.runtime_ready,
-      vram_required_mb: availability.vram_required_mb,
-      vram_source: spec.vram_source,
-      hint: spec.hint,
-    };
-  });
-  sendJson(res, {
-    generated_at: new Date().toISOString(),
-    vram_free_mb:
-      status.netease.vram.free_mb ?? status.indextts.vram.free_mb ?? status.irodori.vram.free_mb ?? status.cosyvoice.vram.free_mb ?? status.sovits.vram.free_mb ?? null,
-    capabilities,
-  });
+export async function capabilitiesHandler(
+  _req: import('express').Request,
+  res: import('express').Response,
+  next?: import('express').NextFunction,
+): Promise<void> {
+  try {
+    const status = await collectRuntimeStatus();
+    const capabilities = CAPABILITIES.map((spec) => {
+      const runtimeStatus = status[spec.runtime];
+      const loaded =
+        spec.kind in runtimeStatus.loadedByKind ? runtimeStatus.loadedByKind[spec.kind] : null;
+      const availability = capabilityAvailability(
+        spec,
+        runtimeStatus.reachable,
+        runtimeStatus.asrModels,
+        capabilityFallbackVram(spec, runtimeStatus),
+        spec.runtime === 'mimo' ? Boolean(config.mimoApiKey) : undefined,
+      );
+      return {
+        id: spec.id,
+        label: spec.label,
+        kind: spec.kind,
+        runtime: spec.runtime,
+        aliases: spec.aliases,
+        reference: spec.ref,
+        audio_input_param: spec.audio_input_param,
+        fixed_params: spec.fixed_params,
+        extra_params: spec.extra_params,
+        endpoint: `POST /api/open/${spec.kind === 'tts' ? 'v1/audio/speech' : spec.kind === 'asr' ? 'v1/audio/transcriptions' : spec.kind === 'vc' ? 'v1/audio/convert' : spec.kind === 'svc' ? 'v1/audio/singing-convert' : 'v1/audio/separate'}`,
+        available: availability.available,
+        loaded: loaded ?? null,
+        weights_ready: availability.weights_ready,
+        weights_source: availability.weights_source,
+        runtime_ready: availability.runtime_ready,
+        vram_required_mb: availability.vram_required_mb,
+        vram_source: spec.vram_source,
+        hint: spec.hint,
+      };
+    });
+    sendJson(res, {
+      generated_at: new Date().toISOString(),
+      vram_free_mb:
+        status.netease.vram.free_mb ?? status.indextts.vram.free_mb ?? status.irodori.vram.free_mb ?? status.gsv5.vram.free_mb ?? status.cosyvoice.vram.free_mb ?? status.sovits.vram.free_mb ?? null,
+      capabilities,
+    });
+  } catch (error) {
+    if (next) next(error);
+    else {
+      res.status(500).json({
+        ok: false,
+        error: {
+          code: 'CAPABILITIES_ERROR',
+          message: error instanceof Error ? error.message : String(error),
+          retryable: true,
+        },
+      });
+    }
+  }
 }
 
 openRouter.get('/v1/models', async (_req, res, next) => {

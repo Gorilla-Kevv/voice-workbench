@@ -1,7 +1,7 @@
 # OPEN API：对外能力网关（阶段 43）
 
-> 面向「别的任务 / Agent」的模型能力调用入口。**纯加法**：工作台 14 个页面继续走
-> `/api/sovits|netease|indextts|irodori|gsv5|voicelib|models` 各自的透传，本层不改它们任何行为。
+> 面向「别的任务 / Agent」的模型能力调用入口。**纯加法**：工作台 18 个页面继续走
+> `/api/sovits|netease|indextts|irodori|gsv5|cosyvoice|voicelib|models` 各自的透传，本层不改它们任何行为。
 > 终端 / Agent 的现成封装见 `docs/CLI.md`（`node scripts/say.mjs`，单条 + 批量）；
 > 面向外部 Agent 的总览（含启动/显存/红线）见 `docs/AGENT-GUIDE.md`。
 >
@@ -88,6 +88,7 @@ OpenAI 形状：`{object:'list', data:[{id, object:'model', owned_by, kind, labe
 | confucius4-tts / indextts-2.5 | ❌ | ✅ `ref_path` | 传 voice_id 时**网关折算成路径** |
 | irodori-tts | ✅ `ref_voice` | ✅ `ref_path` | 另支持 `params.speaker_id` 固化音色 |
 | gpt-sovits-v5 | ✅ `ref_voice` | ✅ `ref_audio_path` | 裸路径必须自带 `params.prompt_text/prompt_lang`；voice_id 自带 |
+| cosyvoice3-tts | ✅ `ref_voice` | ✅ `ref_path` | 9 语言 + 18 方言；`zero_shot` 需 `prompt_text`，`cross_lingual`/`instruct2` 无需 |
 | mimo | `params.voice` | ❌ | preset id 或 data URI |
 
 ## 错误契约
@@ -151,6 +152,6 @@ print(result["text"])
 ## 排障
 
 1. `GET /api/capabilities` 看 `available/loaded/vram_required_mb` 与 `vram_free_mb`；
-2. 503 `OPEN_RUNTIME_UNREACHABLE` → 设置页开服务（netease/indextts/irodori/gsv5 默认按需启动）；
+2. 503 `OPEN_RUNTIME_UNREACHABLE` → 设置页开服务（netease/indextts/irodori/gsv5/cosyvoice 默认按需启动）；
 3. 引擎级错误看 `hint` —— 各服务端的 hint 都是给使用者的下一步动作；
 4. 网关日志：`server/` 的控制台输出。

@@ -43,11 +43,11 @@ function resolvePython() {
 const python = resolvePython();
 const rawArgs = process.argv.slice(2);
 const flags = new Set(['--weights', '--skip-if-missing']);
+const isWeights = rawArgs.includes('--weights');
 const skipIfMissing = rawArgs.includes('--skip-if-missing');
 const passthrough = rawArgs.filter((arg) => !flags.has(arg));
-const isWeights = passthrough.includes('--weights');
 const target = isWeights ? DOWNLOADER : SERVER;
-const args = [target, ...passthrough.filter((arg) => arg !== '--weights')];
+const args = [target, ...passthrough];
 
 /**
  * 端口上已经有人应答就别再起一个：常见于用户先手动跑了 `npm run dev:netease`，

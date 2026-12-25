@@ -36,6 +36,27 @@ export type PreloadModel = 'netease-tts' | 'indextts-tts' | 'irodori-tts' | 'gpt
  * - gpt-sovits-v5 3584 ← `gsv5/app/config.py::REQUIRED_VRAM_MB['v5turbo']`
  *   （坑 78：2776 MB 空闲实测假死，3072 的保守值不再可信，对齐 dev 档）
  */
+async function postWarmup(url: string, label: string): Promise<void> {
+  // 不传 signal = 真正的「不设超时」（首装可能耗时数分钟）。
+  const response = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: '{}',
+  });
+  if (response.ok) return;
+  const raw = await response.text().catch(() => '');
+  let detail = raw.slice(0, 200);
+  try {
+    const parsed = JSON.parse(raw) as { error?: { message?: string; hint?: string } };
+    if (parsed?.error?.message) {
+      detail = [parsed.error.message, parsed.error.hint].filter(Boolean).join(' · ');
+    }
+  } catch {
+    // 非 JSON 错误体，保留截断原文
+  }
+  throw new Error(`${label}预热返回 HTTP ${response.status}${detail ? `：${detail}` : ''}`);
+}
+
 const MODELS: Record<Exclude<PreloadModel, 'none'>, {
   label: string;
   vram_mb: number;
@@ -46,69 +67,34 @@ const MODELS: Record<Exclude<PreloadModel, 'none'>, {
 }> = {
   'netease-tts': {
     label: '网易 Confucius4-TTS',
-    vram_mb: 6144,
-    warmup: async () => {
-      // 不传 signal = 真正的「不设超时」。别写 AbortSignal.timeout(0)：
-      // 那是「0ms 后中止」，实测首装请求 99ms 就被打断（TimeoutError），预加载必失败。
-      // warmup 现在含一次最小真实合成的算子预热（冷启动首条 378 s 的主因），耗时可能到分钟级。
-      await fetch(`${baseUrlOf('netease')}/v1/confucius/warmup`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: '{}',
-      });
-    },
+    // 与默认 fp16 档（netease/app/tts_engine.py::REQUIRED_VRAM_MB）对齐，避免 5.2~6.0GB 空闲误拦
+    vram_mb: 5120,
+    warmup: () => postWarmup(`${baseUrlOf('netease')}/v1/confucius/warmup`, '网易 Confucius4-TTS '),
     release: () => releaseServiceModels('netease'),
   },
   'indextts-tts': {
     label: 'IndexTTS-2.5',
     vram_mb: 5500,
-    warmup: async () => {
-      // 同上：不传 signal（首次装要跑辅助模型网络探测，实测约 4 分钟）
-      await fetch(`${baseUrlOf('indextts')}/v1/warmup`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: '{}',
-      });
-    },
+    warmup: () => postWarmup(`${baseUrlOf('indextts')}/v1/warmup`, 'IndexTTS-2.5 '),
     release: () => releaseServiceModels('indextts'),
   },
   'irodori-tts': {
     label: 'Irodori-TTS（日语）',
     vram_mb: 4700,
-    warmup: async () => {
-      // 同上：不传 signal（实测加载 ~20s）
-      await fetch(`${baseUrlOf('irodori')}/v1/warmup`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: '{}',
-      });
-    },
+    warmup: () => postWarmup(`${baseUrlOf('irodori')}/v1/warmup`, 'Irodori-TTS '),
     release: () => releaseServiceModels('irodori'),
   },
   'gpt-sovits-v5': {
     label: 'GPT-SoVITS v5（turbo）',
     vram_mb: 3584,
-    warmup: async () => {
-      // v5turbo 门槛（3584MB）：坑 78 实测 2776MB 假死后对齐 dev 档
-      await fetch(`${baseUrlOf('gsv5')}/v1/warmup`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: '{}',
-      });
-    },
+    warmup: () => postWarmup(`${baseUrlOf('gsv5')}/v1/warmup`, 'GPT-SoVITS v5 '),
     release: () => releaseServiceModels('gsv5'),
   },
   'cosyvoice-tts': {
     label: 'CosyVoice3（方言/多语种）',
     // 估算 2.5~3.5GB；预加载账本先按服务端准入值 4096 取保守值（实测后回填）
     vram_mb: 4096,
-    warmup: async () => {
-      await fetch(`${baseUrlOf('cosyvoice')}/v1/warmup`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: '{}',
-      });
-    },
+    warmup: () => postWarmup(`${baseUrlOf('cosyvoice')}/v1/warmup`, 'CosyVoice3 '),
     release: () => releaseServiceModels('cosyvoice'),
   },
   sovits: {
@@ -227,8 +213,8 @@ class PreloadService {
       }
     }
 
-    // 2) 检查：现在够不够
-    const vram = await vramMb();
+    // 2) 检查：让位后强制刷新显存读数，避免 3s 旧缓存误拒
+    const vram = await vramMb(true);
     if (vram.free_mb != null && vram.free_mb < meta.vram_mb) {
       this.last = {
         model,
@@ -250,7 +236,7 @@ class PreloadService {
         model,
         ok: true,
         released,
-        vram_free_mb: (await vramMb()).free_mb,
+        vram_free_mb: (await vramMb(true)).free_mb,
         message: `${meta.label} 已预加载`,
       };
       logger.info('启动预加载完成', { ...this.last });

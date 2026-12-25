@@ -176,7 +176,14 @@ export function ResourceBudget({
   const handleRelease = useCallback(async () => {
     setReleasing(true);
     try {
-      const done = await releaseVram({ neteaseTtsLoaded, neteaseAsrLoaded, indexttsLoaded, irodoriLoaded });
+      const done = await releaseVram({
+        neteaseTtsLoaded: neteaseTtsLoaded || snapshot?.loaded_engines['netease-tts'] === true,
+        neteaseAsrLoaded: neteaseAsrLoaded || snapshot?.loaded_engines['netease-asr'] === true,
+        indexttsLoaded: indexttsLoaded || snapshot?.loaded_engines['indextts-tts'] === true,
+        irodoriLoaded: irodoriLoaded || snapshot?.loaded_engines['irodori-tts'] === true,
+        gsv5Loaded: snapshot?.loaded_engines['gpt-sovits-v5'] === true,
+        cosyvoiceLoaded: snapshot?.loaded_engines['cosyvoice-tts'] === true,
+      });
       // 同进程的 trainer 引擎也要能释放：RVC/SVC/ASR 与 GPT-SoVITS 共用一个服务，
       // 当前任务对应模型还没加载时，卸掉 GPT-SoVITS 才是真正的“释放常驻显存”。
       if (usesTrainer && estimate && !estimate.engineLoaded) {
@@ -196,7 +203,7 @@ export function ResourceBudget({
     } finally {
       setReleasing(false);
     }
-  }, [neteaseAsrLoaded, neteaseTtsLoaded, indexttsLoaded, irodoriLoaded, refresh, usesTrainer, estimate]);
+  }, [neteaseAsrLoaded, neteaseTtsLoaded, indexttsLoaded, irodoriLoaded, snapshot?.loaded_engines, refresh, usesTrainer, estimate]);
 
   if (!snapshot && loading) {
     return (

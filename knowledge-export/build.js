@@ -50,11 +50,15 @@ SECTIONS.forEach((sec) => {
   put(`01-参考书-${sec.title}.md`, md);
 });
 
+const gCat = (g) => g.cat || g.category || "杂项";
+const gDef = (g) => g.def || g.explanation || "";
+const rCat = (r) => r.cat || r.category || "杂项";
+
 // 2. 术语表
 let gMd = `# AI 声音知识图谱 · 术语速查表（${GLOSSARY.length} 条）\n\n`;
 gMd += "| 术语名称 | 类别 | 核心概念与实战解释 |\n|---|---|---|\n";
 GLOSSARY.forEach((t) => {
-  gMd += `| **${t.term}** | ${t.cat} | ${strip(t.def)} |\n`;
+  gMd += `| **${t.term}** | ${gCat(t)} | ${strip(gDef(t))} |\n`;
 });
 put("02-声音术语速查表.md", gMd);
 
@@ -62,7 +66,7 @@ put("02-声音术语速查表.md", gMd);
 let rMd = `# AI 声音知识图谱 · 官方开源资源与工具链（${RESOURCES.length} 项）\n\n`;
 rMd += "| 项目名称 | 分类 | 官方链接 | 简介与特长 |\n|---|---|---|---|\n";
 RESOURCES.forEach((r) => {
-  rMd += `| **${r.name}** | ${r.cat} | [GitHub Repo](${r.url}) | ${strip(r.desc)} |\n`;
+  rMd += `| **${r.name}** | ${rCat(r)} | [GitHub Repo](${r.url}) | ${strip(r.desc || "")} |\n`;
 });
 put("03-主流工具与开源清单.md", rMd);
 

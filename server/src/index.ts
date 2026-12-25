@@ -25,12 +25,45 @@ const app = express();
 app.set('trust proxy', 1);
 app.disable('x-powered-by');
 
+function buildCorsOrigin():
+  | boolean
+  | string[]
+  | ((origin: string | undefined, callback: (err: Error | null, allow?: boolean) => void) => void) {
+  if (config.corsOrigin === '*') return true;
+  if (config.corsOrigin) {
+    return config.corsOrigin
+      .split(',')
+      .map((item) => item.trim())
+      .filter(Boolean);
+  }
+  return (origin, callback) => {
+    if (!origin) return callback(null, true);
+    const allowed = /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(origin);
+    callback(null, allowed);
+  };
+}
+
 app.use(
   cors({
-    origin: config.corsOrigin === '*' ? true : config.corsOrigin.split(',').map((item) => item.trim()),
+    origin: buildCorsOrigin(),
     credentials: false,
   }),
 );
+
+// 简易访问日志：挂在所有反向代理与原生路由之前，确保代理/音色库/模型请求也被记录
+app.use((req, res, next) => {
+  const startedAt = Date.now();
+  res.on('finish', () => {
+    if (req.path === '/api/health') return;
+    logger.info('请求', {
+      method: req.method,
+      path: req.path,
+      status: res.statusCode,
+      ms: Date.now() - startedAt,
+    });
+  });
+  next();
+});
 
 // GPT-SoVITS 代理必须挂在 express.json() **之前**：
 // 它需要原始请求流（音频上传是 multipart，流式合成是 NDJSON），
@@ -63,21 +96,6 @@ app.use('/api/models', modelsRouter);
 
 // 克隆样本经 base64 传输，需要放宽请求体上限
 app.use(express.json({ limit: config.jsonBodyLimit }));
-
-// 简易访问日志
-app.use((req, res, next) => {
-  const startedAt = Date.now();
-  res.on('finish', () => {
-    if (req.path === '/api/health') return;
-    logger.info('请求', {
-      method: req.method,
-      path: req.path,
-      status: res.statusCode,
-      ms: Date.now() - startedAt,
-    });
-  });
-  next();
-});
 
 app.use('/api', apiRouter);
 
@@ -181,14 +199,14 @@ for (const signal of ['SIGTERM', 'SIGINT'] as const) {
     server.close(() => {
       void Promise.allSettled([
         sovitsSupervisor.stop(),
-        ...runtimeSupervisors.map((s) => s.shutdown()),
+        ...runtimeSupervisors.map((s) => s.stopManagedOnly()),
       ]).finally(() => process.exit(0));
     });
-    // 兜底：8 秒内没退干净就强退，但先把子进程带走
+    // 兜底：8 秒内没退干净就强退，但先把自托管子进程带走
     setTimeout(() => {
       void Promise.allSettled([
         sovitsSupervisor.stop(),
-        ...runtimeSupervisors.map((s) => s.shutdown()),
+        ...runtimeSupervisors.map((s) => s.stopManagedOnly()),
       ]).finally(() => process.exit(0));
     }, 8_000).unref();
   });

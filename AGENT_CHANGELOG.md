@@ -7,6 +7,94 @@
 
 ---
 
+## [2026-12-25 BY Antigravity] 阶段三 架构收敛、死代码与 lint 清零、P2 性能/逻辑修复与核心文档同步
+
+- **文件改动**：
+  - **前端死代码、ESLint 清零与陈旧文案**：
+    - `app/src/pages/SynthesisPage.tsx`：移除不可达 `isSovits` 分支、`SovitsVoicePicker` 导入与 `sovits` state；删除未引用组件 `app/src/components/features/SovitsVoicePicker.tsx`。
+    - 清理 33 个全仓零引用（含 UI 内部传递依赖图校验）的 shadcn 模板文件（保留全部 20 个在用组件）。
+    - `app/src/components/ui/badge.tsx`、`app/src/components/ui/button.tsx`：移除未外部引用的 `badgeVariants`/`buttonVariants` 导出以消除 `react-refresh/only-export-components`。
+    - `app/src/hooks/useHistory.ts`：`limitRef.current` 迁入 `useEffect`，初始化读取改为带 `cancelled` 守卫的异步 `then`。
+    - `app/src/hooks/useSettings.ts`：移除零调用的 `version` state 与 effect 内同步 `setVersion`。
+    - `app/src/lib/direct-api.ts`：修复正则字符类多余转义 `\[`。
+    - `app/src/components/features/ResourceBudget.tsx`：`handleRelease` 依赖数组补全 `snapshot?.loaded_engines`。
+    - `app/src/types/index.ts`：`HealthInfo` 补全 `irodori`/`gsv5`/`cosyvoice`。
+    - `app/src/App.tsx`：修正 `netease-asr` 描述、MiMo header 去 `settings.providerId` 分支、`voices` 标注为跨模型共享音色库。
+    - `app/src/pages/SettingsPage.tsx`：更新本地服务说明为「六个本地模型服务」。
+  - **网关架构收敛与 P2 修复**：
+    - `server/src/lib/proxyForward.ts`：新增 `createSatelliteProxy` 工厂（统一 503 结构化错误、5s 探活缓存、安全 `URL` 解析、`200 <= statusCode < 400` 判活）。
+    - `server/src/routes/{netease,indextts,irodori,gsv5,cosyvoice}.ts`：收敛为 ~20 行薄声明，保留全部导出名与错误契约。
+    - `server/src/services/runtime.ts`：5 个 supervisor 的 `unloadEndpoints` 改为源自 `RUNTIME_SERVICES[id].releasePaths`（单一事实源）。
+    - `server/src/routes/index.ts`：`/api/health` 的 5 个卫星 `*Summary()` 改为 `Promise.all` 并行探测；同步路由调试清单。
+    - `server/src/index.ts`：访问日志中间件移至所有代理与原生路由之前（`express.json()` 仍严格位于其后）。
+    - `server/src/lib/http.ts`：`clearTimeout(timer)` 移至 `finally`，确保响应体流读取阶段同样受超时保护。
+    - `server/.env.example`：更新 `CORS_ORIGIN=` 默认语义注释，补齐 5 个卫星运行时 `*_URL` 与 `*_PROXY_TIMEOUT_MS`。
+  - **Python P2 性能/逻辑修复与硬件探测缓存**：
+    - `trainer/app/vc/merge.py`：新增 `_check_compatible_loaded`，`merge_models` 前置单次加载各 checkpoint，消除 key 循环内重复 `torch.load`。
+    - `trainer/app/svc/training.py`：`_pick_interval` 增加最小间隔下限，避免质数总步数退化为每 1 步保存/验证。
+    - `trainer/app/training.py`：`_slice_input` 改为静态判断 `request.run_denoise`，修复 `plan()` 阶段目录尚未创建导致指向错误的问题。
+    - `{netease,indextts,irodori,cosyvoice}/app/hardware.py` 与 `gsv5/app/gsv5_engine.py`：为 `nvidia-smi` 调用补充线程安全的 2s TTL 缓存与 Windows `CREATE_NO_WINDOW`。
+  - **工具脚本与核心文档同步**：
+    - `package.json`：新增 `"knowledge:build": "node knowledge-export/build.js"`。
+    - 同步更新 `README.md`、`HANDOFF.md`、`PROGRESS.md`、`docs/OPEN-API.md`、`docs/AGENT-GUIDE.md` 中的过时计数、重复编号及 CosyVoice3 / Irodori 状态。
+- **验证（离线，未启动 GPU 服务）**：
+  - `npm run typecheck`（app + server）：0 错；
+  - `npm run build`（app + server）：成功；
+  - `npm --prefix app run lint`：**0 错误、0 警告**；
+  - `npm run knowledge:build`：成功，`knowledge-export/*.md` 零 `| undefined |`；
+  - 8 个改动 Python 文件全部 `py_compile` 通过；
+  - 新增 Phase 3 验证：`.tmp/verify_p2_phase3.py` 16/16、`.tmp/verify_p2_phase3.mts` 4/4（`/api/health` 并行 11ms）；
+  - 全量回归锁：`verify_asr_gate.py` 25/25、`verify_asr_sensevoice.py` 15/15 (+2 SKIP)、`verify_p0_python.py` 21/21、`verify_p1_python.py` 11/11、`verify_p0_gateway.mts` 9/9、`verify_p1_gateway.mts` 7/7、`verify_open_gateway.mts` 30/30（末尾为已知 Windows Node 24 libuv teardown assertion）。
+- **回滚方式**：`git checkout --` 上述文件；无数据库或历史数据迁移。
+
+---
+
+## [2026-12-25 BY Antigravity] 阶段二 P1 核心交互断链、显存仲裁闭环与后端高危 P1 修复
+
+- **文件改动**：
+  - **前端交互断链与 `hint` 契约**：`app/src/pages/SingingConversionPage.tsx`（翻唱向导 `onJobDone` 优先读 `produced.urls` 防 3 轨丢失）、`app/src/pages/IrodoriTrainingPage.tsx`（以 `prepareRunning`/`trainRunning` 替代 `jobId !== null`，终态解锁按钮）、`app/src/hooks/useGuideProgress.ts`（`useMemo` 补 `tick` 依赖）、`app/src/components/features/ModelEditDialog.tsx`（改名后用 `result.new_id` 调 `update`）、`app/src/components/features/ErrorAlert.tsx`（恢复服务端 `error.hint` 优先展示）。
+  - **显存仲裁/释放闭环与第 5/6 运行时接入**：`app/src/lib/arbiter.ts`（补 `cosyvoice-tts`/`cosyvoice`）、`app/src/lib/resources.ts`（接入 `cosyvoice-tts`、`releaseVram` 补 `gsv5`/`cosyvoice`、修正 `batch` 映射 `sovits` 及 `netease-tts=5120`/`netease-asr=6144` 口径）、`app/src/components/features/ResourceBudget.tsx`（合并 `snapshot.loaded_engines` 防漏卸）、`app/src/pages/Gsv5Page.tsx`（解除关闭态启动按钮自锁、补 `onEvict`）、`app/src/pages/CosyvoiceTtsPage.tsx`（接入 `ResourceBudget`/`focusBeforeRun`/`useResultStack`/`ResultStack`/`SlimAudioPlayer`、`instruct2` 不再强校验 `prompt_text`）、其余 7 个页面（`Asr`/`Batch`/`Gsv5`/`IrodoriTts`/`IrodoriTraining`/`NeteaseTts`/`SingingConversion`/`Training`/`VoiceConversion`）全部由 `void focusBeforeRun` 改为 `await focusBeforeRun`。
+  - **泄露、定时器与轮询风暴**：`app/src/lib/audio.ts`（`ensureGainGraph` 补 `sourceCache.set` 与 `gainCache`）、`app/src/hooks/useIrodoriJob.ts`（终态停 `clock`）、`app/src/hooks/useSynthesis.ts` + `app/src/App.tsx`（三页独立 `storageKey`）、`app/src/hooks/useRecorder.ts`（`mountedRef`/`startingRef` 防麦克风泄露，修 2 条 lint）、`app/src/pages/OutputsPage.tsx`（`audioCacheRef` 卸载回收 URL）、`app/src/App.tsx`（`enabled=false` 及网易主服务就绪时降频轮询）。
+  - **知识导出修复**：`knowledge-export/build.js`（补 `cat||category`、`def||explanation` 归一）并重编译全部 `.md`，彻底消除 `| undefined |`。
+  - **网关与脚本**：`server/src/lib/vram.ts`（`vramMb(force)`）、`server/src/services/preload.ts`（`postWarmup` 校验 `response.ok` 不吞 5xx、让位后强刷显存、`netease-tts` 对齐 fp16 `5120`）、`server/src/services/arbiter.ts`（串行 `opQueue`、代际令牌防旧心跳反杀、区分 `ARBITER_TIMEOUT` 与未运行）、`server/src/services/runtime.ts`（`ensureStarted` 同步占位防 TOCTOU、新增 `stopManagedOnly`）、`server/src/index.ts`（SIGTERM 改调 `stopManagedOnly`）、`server/src/services/modelRegistry.ts`（`reject` 策略拦截同名异大小覆盖）、`server/src/routes/models.ts`（`streamToTemp` 监听 `aborted`/`close`）、`server/src/routes/open.ts`（`irodori-tts` `params.speaker_id` 去死锁、全端点支持 `focus`、`sovits.loadedByKind` 融合 `/health`+`resident`、读 `gsv5` 显存、`capabilitiesHandler` 加 `try/catch`）、`server/src/services/openClients.ts`（拆分 `OPEN_UPSTREAM_TIMEOUT`）、`scripts/netease.mjs`（先判 `isWeights` 再过滤 `--weights`）。
+  - **`trainer/` 与五卫星运行时**：`trainer/app/api.py`（`/v1/annotations/audio` 移至 `/{job_id}` 之前、注册 `SeparationError`/`CoverError` 400 处理器）、`trainer/app/sovits/worker/server.py`（单读者 `_stdin_reader` 分发线程恢复实时 `interrupt`）、`trainer/app/routers/{uvr,vc,svc}.py`（`wait=True` 走 `asyncio.to_thread`、取消分支抛 `CancelledError`）、`gsv5/app/api.py`（变体切换比对 `ENGINE.loaded_variant != variant`、`/health` 补 `pid`/`vram`）、`gsv5/app/errors.py` & `indextts/app/errors.py`（默认状态码 500→400）、`cosyvoice/app/synth.py`（`_resolve_voice` 回填 `prompt_text`、仅 `zero_shot` 强校验 `prompt_text`）、`irodori/app/synth.py`（`speaker_id` 白名单与越界拦截）、`netease/app/r2t2_worker.py`（`stream_delta` 补 `id`、降级重采样步长改为 `sr / TARGET_SR`）。
+- **验证（离线，未启动 GPU 服务）**：
+  - `node knowledge-export/build.js` 通过，`knowledge-export/*.md` 零 `| undefined |`；
+  - `npm run typecheck`、`npm run build` 均通过；
+  - 涉及的 10 个 Python 文件全部 `py_compile` 通过；
+  - 回归锁：`verify_asr_gate.py` 25/25、`verify_asr_sensevoice.py` 15/15 (+2 SKIP)、`verify_p0_python.py` 21/21、`verify_open_gateway.mts` 30/30、`verify_p0_gateway.mts` 9/9；
+  - 新增 P1 专项验证：`.tmp/verify_p1_gateway.mts` 7/7、`.tmp/verify_p1_python.py` 11/11 全部通过。
+- **回滚方式**：`git checkout --` 上述文件；无数据库或历史数据迁移。
+
+---
+
+## [2026-12-25 BY Antigravity] 阶段一 P0 止血修复（全 11 项高危缺陷）
+
+- **文件改动**：
+  - **P0-1（默认 CORS + 音色库外部文件误删/任意读删）**：`server/src/config/index.ts`（`corsOrigin` 默认 `''`）、`server/src/index.ts`（新增 `buildCorsOrigin()` 默认仅放行 localhost/127.0.0.1）、`server/src/services/voiceLibrary.ts`（`isInsideAudioDir`/`validateExternalAudioPath`、`replaceVoiceAudio` 先记 `wasManaged` 再决定是否删旧文件、`updateVoice` 切外部路径重置 `origin='external'`）、`trainer/app/sovits/voices.py`（同步补齐外部后缀校验与目录包含检查）。
+  - **P0-2（MiMo 服务端密钥外泄 + SSRF）**：`server/src/services/mimo.ts`（`assertSafeCustomBaseUrl` 仅允许公网 HTTPS；`usingServerKey` 时禁自定义 `baseUrl`）、`server/src/routes/config.ts`、`server/src/lib/errors.ts`（增 `INVALID_BASE_URL` / `CUSTOM_BASE_URL_FORBIDDEN`）。
+  - **P0-3（6 路反代断流崩溃 + 响应头错写 `Host` + `errorHandler` 缺 `headersSent` 守卫）**：新增 `server/src/lib/proxyForward.ts`（分离请求/响应头过滤、补齐 `proxyRes`/`req`/`proxyReq` `error`/`timeout`/`aborted`/`close` 监听），重构 `server/src/routes/{sovits,netease,indextts,irodori,gsv5,cosyvoice}.ts`，更新 `server/src/middleware/errorHandler.ts`。
+  - **P0-4（三进程共享 `voicelib/voices.json` 无锁覆盖清空）**：`server/src/services/voiceLibrary.ts`、`trainer/app/sovits/voices.py`、`irodori/app/si_train.py` 统一接入 `voices.json.lock` 排他锁（15s 陈旧锁回收）+ 唯一 `.tmp` + `fsync` + 原子 `rename`/`os.replace` 重试；写路径 `strict=True` 读错拒写（绝不返 `[]` 清库）。
+  - **P0-5（`gsv5` 全量路由 `async def` 冻结事件循环）**：`gsv5/app/api.py` 6 个路由全改为同步 `def`。
+  - **P0-6（`irodori` 合成异常触发 `_BUSY_LOCK` 双重释放）**：`irodori/app/synth.py` 落实单一所有权（`worker.start()` 成功后仅由工作线程 `finally` 释放）、`irodori/app/engine.py` `release_busy()` 改 `try/except RuntimeError`。
+  - **P0-7（`netease` R2T2 worker 退出未唤醒 `_pending` 挂死 1800s）**：`netease/app/r2t2.py` 增加 `_state_lock` 保护并在 `_read_loop` EOF 退出时以 `WORKER_EXITED` 立即唤醒所有等待请求。
+  - **P0-8（GPT-SoVITS 训练 `run_asr=True` 覆写清单路径必败）**：`trainer/app/training.py` `_inline_import` 加 `if not request.run_asr:` 守卫。
+  - **P0-9（RVC LoRA 假合并底模 + `Conv1d`/`ConvTranspose1d` `einsum` 必炸）**：`trainer/app/vc/lora.py` 修复 `merged_weight_delta` 与 `weight_norm` 合并逻辑、新增 `export_merged_checkpoint`（文件对象写盘规避 Windows 奇数中文路径坑）；`trainer/app/vc/training.py` 移除 `shutil.copy2` 假合并。
+  - **P0-10 & P0-11（`EngineRegistry` 死锁 / `/models/load` 即载即卸 / SoVITS 脱管 / 无执行锁）**：`trainer/app/runtime.py` 增 `invalidate_vram_cache()`；`trainer/app/engine.py` 分离 `_resident`/`_in_use_engine`/`_in_use_count`/`_training_engine` 并先校验 VRAM 再置训练位；`trainer/app/training.py` 将 `hooks.start()` 迁入 `try`；`trainer/app/api.py` 修 `_begin_training` 原子回滚并将 `/v1/pipeline/warmup`、`/v1/weights/load(eager)`、`/v1/tts`、`/v1/tts/stream`、`infer_runner` 接入 `acquire("sovits", keep_resident=True)`；`trainer/app/routers/{vc,svc,asr}.py` 改 `keep_resident=True`；`trainer/app/svc/cover.py` 分离 `uvr5` 与 `svc` 锁避免嵌套冲突。
+- **验证（离线，未启动 GPU 服务）**：
+  - `npm run typecheck`、`npm run build` 全绿；
+  - 涉及的 16 个 Python 文件全部 `py_compile` 通过；
+  - 既有回归锁全绿：`verify_asr_gate.py` 25/25、`verify_asr_sensevoice.py` 15/15 (+2 SKIP)、`verify_open_gateway.mts` 30/30；
+  - 新增 P0 专项验证：`.tmp/verify_p0_gateway.mts` 9/9、`.tmp/verify_p0_python.py` 21/21 全部通过。
+- **对其他 Agent 的影响**：
+  - 网关默认 CORS 不再是 `*`（仅放行本机 localhost/127.0.0.1 与无 Origin 请求；局域网/自定义来源需显式配 `CORS_ORIGIN`）。
+  - 使用服务端 `MIMO_API_KEY` 时不允许覆盖自定义 `baseUrl`；BYOK 自定义地址须为公网 HTTPS。
+  - `voicelib/` 三个写进程现共用 `voicelib/voices.json.lock`；写入口若遇损坏索引会拒绝覆盖并返回 `VOICELIB_INDEX_CORRUPT`。
+  - `trainer` `EngineRegistry` 新增执行互斥（并发跨引擎返 `ENGINE_BUSY`）与 `keep_resident` 常驻语义；`status()` 新增 `resident` 字段（纯增量）。
+- **回滚方式**：`git checkout --` 上述文件并删除 `server/src/lib/proxyForward.ts`；无数据库或历史数据迁移。
+
+---
+
 ## [2026-11-11 BY Qoder] 更正：CosyVoice3 性能结论（撤回过重表述，改为条件化区间）
 
 - **文件改动**：docs/COSYVOICE3-INTEGRATION.md（头部状态与 §1 速度行）、HANDOFF.md（坑 117 ④⑤）、PROGRESS.md（阶段 49补披露）、本 changelog。

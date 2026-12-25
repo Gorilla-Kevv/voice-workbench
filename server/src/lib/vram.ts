@@ -14,9 +14,9 @@ import { execFile } from 'node:child_process';
 const CACHE_TTL_MS = 3_000;
 let cached: { at: number; free: number | null; total: number | null } = { at: 0, free: null, total: null };
 
-export function vramMb(): Promise<{ free_mb: number | null; total_mb: number | null; source: string }> {
+export function vramMb(force = false): Promise<{ free_mb: number | null; total_mb: number | null; source: string }> {
   const now = Date.now();
-  if (now - cached.at < CACHE_TTL_MS) {
+  if (!force && now - cached.at < CACHE_TTL_MS) {
     return Promise.resolve({
       free_mb: cached.free,
       total_mb: cached.total,

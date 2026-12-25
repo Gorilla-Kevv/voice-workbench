@@ -254,6 +254,12 @@ export interface HealthInfo {
   netease?: GatewayServiceStatus;
   /** IndexTTS 服务（:9883）探活汇总 */
   indextts?: GatewayServiceStatus;
+  /** Irodori 服务（:9884）探活汇总 */
+  irodori?: GatewayServiceStatus;
+  /** GPT-SoVITS v5 服务（:9885）探活汇总 */
+  gsv5?: GatewayServiceStatus;
+  /** CosyVoice3 服务（:9886）探活汇总 */
+  cosyvoice?: GatewayServiceStatus;
   providers?: {
     mimo: { available: boolean; requiresKey: boolean };
     'gpt-sovits': { available: boolean };

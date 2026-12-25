@@ -91,6 +91,7 @@ export function buildSegmentFilename(index: number, text: string, total: number)
 /** 缓存元素与音频节点图的映射，避免重复 createMediaElementSource 抛错 */
 const sourceCache = new WeakMap<HTMLMediaElement, MediaElementAudioSourceNode>();
 const contextCache = new WeakMap<HTMLMediaElement, AudioContext>();
+const gainCache = new WeakMap<HTMLMediaElement, GainNode>();
 
 /**
  * 为 <audio> 元素接入 Web Audio 增益链，缓解部分音频音量偏小的问题。
@@ -115,9 +116,13 @@ export function ensureGainGraph(element: HTMLMediaElement, gainValue: number): G
       gain.gain.value = gainValue;
       source.connect(gain);
       gain.connect(context.destination);
+      sourceCache.set(element, source);
+      gainCache.set(element, gain);
       return gain;
     }
-    return null;
+    const existingGain = gainCache.get(element) ?? null;
+    if (existingGain) existingGain.gain.value = gainValue;
+    return existingGain;
   } catch {
     return null;
   }

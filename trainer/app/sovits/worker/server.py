@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import json
 import os
+import queue
 import sys
 import threading
 import time
@@ -458,6 +459,7 @@ class Worker:
         self._holder = Holder()
         self._write_lock = threading.Lock()
         self._interrupt_event = threading.Event()
+        self._queue: "queue.Queue[Optional[Dict[str, Any]]]" = queue.Queue()
         self._stop = False
 
     # ------------------------------------------------------------------
@@ -485,34 +487,39 @@ class Worker:
     # interrupt 通道
     # ------------------------------------------------------------------
 
-    def _interrupt_loop(self, lines: Any) -> None:
-        """专门收 `interrupt` 的读线程。
+    def _stdin_reader(self, lines: Any) -> None:
+        """单读者 stdin 分发线程：interrupt 立即执行，其余请求入队给主循环顺序处理。
 
-        为什么必须单开一根：取消要能插进正在跑的 `synthesize`/`stream` 里，
-        而主线程那时正被占着。这条线程只认 interrupt 一种方法，
-        其余消息（理论上不会有）直接丢掉。
+        避免主循环与 interrupt 线程争读同一个 sys.stdin；主循环正忙于
+        synthesize/stream 时，interrupt 仍能立刻打断官方管线。
         """
-        for raw in lines:
-            try:
-                message = proto.decode(raw)
-            except ProtocolError:
-                continue
-            if not message:
-                continue
-            if message.get("kind") == proto.KIND_REQUEST and message.get("method") == "interrupt":
-                msg_id = str(message.get("id") or "")
-                # 回报 `Holder.stop()` 的**真实**返回值 —— 不能硬编码 True。
-                # 官方 `TTS.stop()` 只在有管线时才存在；没有管线时 `Holder.stop()`
-                # 返回 False，这正是主进程 `/v1/pipeline/stop` 要转达给用户的语义
-                # （「当前没有在跑的推理」）。
-                stopped = False
+        try:
+            for raw in lines:
                 try:
-                    stopped = self._holder.stop()
-                    self._log("收到 interrupt，官方 stop() 返回 %s" % stopped)
-                except Exception as exc:  # noqa: BLE001
-                    self._log("interrupt 处理失败：%s" % exc)
-                if msg_id:
-                    self._send(proto.response(msg_id, {"stopped": bool(stopped)}))
+                    message = proto.decode(raw)
+                except ProtocolError as exc:
+                    self._log("协议错误：%s" % exc.message)
+                    continue
+                if not message or message.get("kind") != proto.KIND_REQUEST:
+                    continue
+                if message.get("method") == "interrupt":
+                    msg_id = str(message.get("id") or "")
+                    stopped = False
+                    try:
+                        stopped = self._holder.stop()
+                        self._log("收到 interrupt，官方 stop() 返回 %s" % stopped)
+                    except Exception as exc:  # noqa: BLE001
+                        self._log("interrupt 处理失败：%s" % exc)
+                    if msg_id:
+                        self._send(proto.response(msg_id, {"stopped": bool(stopped)}))
+                    continue
+                self._queue.put(message)
+        finally:
+            self._queue.put(None)
+
+    def _interrupt_loop(self, lines: Any) -> None:
+        """兼容旧调用入口：委托给 _stdin_reader。"""
+        self._stdin_reader(lines)
 
     # ------------------------------------------------------------------
     # 主循环
@@ -522,22 +529,21 @@ class Worker:
         self._send(proto.notice("ready", self._hello()))
         self._log("worker 就绪，等待请求")
 
-        # 主循环直接迭代 sys.stdin（不另起线程）：
-        # 协议是「父进程发一条、worker 回一条」的严格配对，读一行处理一行最直观。
-        for raw in sys.stdin:
-            try:
-                message = proto.decode(raw)
-            except ProtocolError as exc:
-                self._log("协议错误：%s" % exc.message)
-                continue
-            if not message:
-                continue
-            if message.get("kind") != proto.KIND_REQUEST:
-                continue
+        reader = threading.Thread(
+            target=self._stdin_reader,
+            args=(sys.stdin,),
+            daemon=True,
+            name="sovits-worker-stdin",
+        )
+        reader.start()
+
+        while not self._stop:
+            message = self._queue.get()
+            if message is None:
+                break
             method = str(message.get("method") or "")
             msg_id = str(message.get("id") or "")
             if method == "interrupt":
-                # 主循环此时不可能收到（interrupt 由读线程独占），兜个底
                 self._send(proto.response(msg_id, {"stopped": bool(self._holder.stop())}))
                 continue
             if method == "shutdown":

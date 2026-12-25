@@ -4,7 +4,7 @@ from __future__ import annotations
 
 
 class IndexTtsError(Exception):
-    def __init__(self, code: str, message: str, hint: str, status: int = 500) -> None:
+    def __init__(self, code: str, message: str, hint: str, status: int = 400) -> None:
         super().__init__(message)
         self.code = code
         self.message = message

@@ -23,6 +23,8 @@ export function useRecorder(options: UseRecorderOptions = {}) {
   const chunksRef = useRef<Blob[]>([]);
   const streamRef = useRef<MediaStream | null>(null);
   const timerRef = useRef<number | null>(null);
+  const mountedRef = useRef(true);
+  const startingRef = useRef(false);
 
   const cleanup = useCallback(() => {
     if (timerRef.current !== null) {
@@ -34,23 +36,35 @@ export function useRecorder(options: UseRecorderOptions = {}) {
     recorderRef.current = null;
   }, []);
 
-  useEffect(() => cleanup, [cleanup]);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      cleanup();
+    };
+  }, [cleanup]);
 
   const stop = useCallback(() => {
-    recorderRef.current?.state === 'recording' && recorderRef.current.stop();
+    if (recorderRef.current?.state === 'recording') {
+      recorderRef.current.stop();
+    }
   }, []);
 
   const start = useCallback(async () => {
+    if (startingRef.current || recorderRef.current?.state === 'recording') return;
+    startingRef.current = true;
     setError(null);
     setResult(null);
     setSeconds(0);
 
     if (!navigator.mediaDevices?.getUserMedia) {
+      startingRef.current = false;
       setStatus('error');
       setError('当前浏览器不支持录音，请改用 Chrome / Edge，或直接上传音频文件');
       return;
     }
     if (!window.isSecureContext) {
+      startingRef.current = false;
       setStatus('error');
       setError('录音功能需要在 HTTPS 或 localhost 环境下使用，当前页面非安全上下文');
       return;
@@ -61,6 +75,11 @@ export function useRecorder(options: UseRecorderOptions = {}) {
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: { echoCancellation: true, noiseSuppression: true, channelCount: 1 },
       });
+      if (!mountedRef.current) {
+        // 请求权限期间组件已卸载：立刻释放麦克风轨，避免常亮泄露
+        stream.getTracks().forEach((track) => track.stop());
+        return;
+      }
       streamRef.current = stream;
       chunksRef.current = [];
 
@@ -72,7 +91,7 @@ export function useRecorder(options: UseRecorderOptions = {}) {
       };
 
       recorder.onstop = async () => {
-        setStatus('processing');
+        if (mountedRef.current) setStatus('processing');
         if (timerRef.current !== null) {
           window.clearInterval(timerRef.current);
           timerRef.current = null;
@@ -80,11 +99,15 @@ export function useRecorder(options: UseRecorderOptions = {}) {
         try {
           const raw = new Blob(chunksRef.current, { type: recorder.mimeType || 'audio/webm' });
           const wav = await convertToWav(raw);
-          setResult(wav);
-          setStatus('idle');
+          if (mountedRef.current) {
+            setResult(wav);
+            setStatus('idle');
+          }
         } catch (conversionError) {
-          setStatus('error');
-          setError(conversionError instanceof Error ? conversionError.message : '音频转码失败，请重试');
+          if (mountedRef.current) {
+            setStatus('error');
+            setError(conversionError instanceof Error ? conversionError.message : '音频转码失败，请重试');
+          }
         } finally {
           cleanup();
         }
@@ -96,14 +119,15 @@ export function useRecorder(options: UseRecorderOptions = {}) {
       timerRef.current = window.setInterval(() => {
         setSeconds((prev) => {
           const next = prev + 1;
-          if (next >= maxSeconds) {
-            recorderRef.current?.state === 'recording' && recorderRef.current.stop();
+          if (next >= maxSeconds && recorderRef.current?.state === 'recording') {
+            recorderRef.current.stop();
           }
           return next;
         });
       }, 1_000);
     } catch (mediaError) {
       cleanup();
+      if (!mountedRef.current) return;
       setStatus('error');
       const name = mediaError instanceof Error ? mediaError.name : '';
       setError(
@@ -113,6 +137,8 @@ export function useRecorder(options: UseRecorderOptions = {}) {
             ? '未检测到可用的麦克风设备，请改为上传音频文件'
             : '无法启动录音，请检查麦克风设备或改为上传音频文件',
       );
+    } finally {
+      startingRef.current = false;
     }
   }, [cleanup, maxSeconds]);
 

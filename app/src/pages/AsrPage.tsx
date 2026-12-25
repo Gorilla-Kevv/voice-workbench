@@ -194,7 +194,7 @@ export function AsrPage() {
       return;
     }
     // 转写前把另一端的常驻模型卸掉（网易 TTS 常驻 4.9 GB，会挤掉 ASR）
-    void focusBeforeRun('asr');
+    await focusBeforeRun('asr');
     setTranscribing(true);
     try {
       const result = await asrApi.transcribe({

@@ -857,7 +857,7 @@ function CoverWizard({
     setBusy(true);
     setError(null);
     // 开跑前先把另一端的常驻模型卸掉（翻唱含分离，最吃显存）
-    void focusBeforeRun('svc');
+    await focusBeforeRun('svc');
     pendingRef.current = { songName: state.file.name, model: displayModelOf(state.model) };
     try {
       const result = await svcApi.cover({
@@ -895,7 +895,9 @@ function CoverWizard({
 
   const onJobDone = (job: SovitsJob) => {
     const produced = (job.artifacts as { artifacts?: Record<string, string>; urls?: Record<string, string> } | null) ?? {};
-    pushCover(collectArtifacts(produced.artifacts ?? produced.urls ?? {}));
+    const map =
+      produced.urls && Object.keys(produced.urls).length > 0 ? produced.urls : (produced.artifacts ?? {});
+    pushCover(collectArtifacts(map));
     notifyVcRunChanged();
     onChanged();
   };
@@ -1146,7 +1148,7 @@ function SeparateOnlyCard() {
     if (!file) return;
     setBusy(true);
     setError(null);
-    void focusBeforeRun('uvr5');
+    await focusBeforeRun('uvr5');
     try {
       const payload = await uvrApi.separate({ file, preset, wait: true });
       if (!payload.ok) throw new Error('分离失败');

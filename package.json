@@ -32,7 +32,8 @@
     "irodori:weights": "node scripts/irodori.mjs --weights",
     "dev:cosyvoice": "node scripts/cosyvoice.mjs",
     "cosyvoice:check": "node scripts/cosyvoice.mjs --check",
-    "cosyvoice:weights": "node scripts/cosyvoice.mjs --weights"
+    "cosyvoice:weights": "node scripts/cosyvoice.mjs --weights",
+    "knowledge:build": "node knowledge-export/build.js"
   },
   "devDependencies": {
     "concurrently": "^9.1.2"

@@ -10,7 +10,9 @@ export function useHistory(limit: number) {
   const [records, setRecords] = useState<HistoryRecord[]>([]);
   const [loading, setLoading] = useState(true);
   const limitRef = useRef(limit);
-  limitRef.current = limit;
+  useEffect(() => {
+    limitRef.current = limit;
+  }, [limit]);
 
   const refresh = useCallback(async () => {
     const list = await store.listRecords();
@@ -19,8 +21,16 @@ export function useHistory(limit: number) {
   }, []);
 
   useEffect(() => {
-    void refresh();
-  }, [refresh]);
+    let cancelled = false;
+    void store.listRecords().then((list) => {
+      if (cancelled) return;
+      setRecords(list);
+      setLoading(false);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const add = useCallback(
     async (record: HistoryRecord, blobs: Blob[]) => {

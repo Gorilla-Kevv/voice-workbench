@@ -24,6 +24,8 @@ interface ResultMeta {
 
 interface UseSynthesisOptions {
   onSuccess?: (result: SynthesisResult) => void;
+  /** 独立的结果栈存储键（避免多个合成页互相覆盖） */
+  storageKey?: string;
 }
 
 export interface SubmissionState {
@@ -48,7 +50,10 @@ export function useSynthesis(options: UseSynthesisOptions = {}) {
    *   （坑 18：Blob 类结果配 serialize 是必坑项）；刷新后的回看由 IndexedDB 历史记录承担；
    * - 淘汰 / 删除时由 onEvict 释放播放地址，行为与旧实现等价，只是把账交给底座管。
    */
-  const resultStack = useResultStack<SynthesisResult>({ storageKey: 'synthesis-results', onEvict: releaseResult });
+  const resultStack = useResultStack<SynthesisResult>({
+    storageKey: options.storageKey ?? 'synthesis-results',
+    onEvict: releaseResult,
+  });
   // push/remove/clear 都是底座内部 useCallback 的稳定引用，解构出来既好用也让 deps 静态可读
   const { push: pushResult, entries: stackEntries, remove: removeStackEntry, clear: clearStack } = resultStack;
   const results = useMemo(() => stackEntries.map((entry) => entry.item), [stackEntries]);

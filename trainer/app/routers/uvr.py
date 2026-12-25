@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import shutil
 import time
 import uuid
@@ -181,10 +182,11 @@ def register(app: FastAPI, ctx) -> None:
             "use_cache": use_cache,
         }
 
-        # 同步模式：短音频或"只想先听一下分离效果"，不必走任务轮询
+        # 同步模式：短音频或"只想先听一下分离效果"，丢进线程池避免阻塞事件循环
         if wait:
             started = time.time()
-            result = ctx.uvr5.separate(
+            result = await asyncio.to_thread(
+                ctx.uvr5.separate,
                 home=_home(ctx),
                 src=src,
                 preset_key=request["preset"],

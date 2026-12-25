@@ -37,6 +37,7 @@ class R2T2Manager:
         self._settings = settings
         self._proc: Optional[subprocess.Popen] = None
         self._lock = threading.Lock()
+        self._state_lock = threading.Lock()
         self._pending: dict[str, threading.Event] = {}
         self._results: dict[str, dict] = {}
         self._stream_queues: dict[str, list] = {}
@@ -154,20 +155,36 @@ class R2T2Manager:
             elif kind == "ready":
                 self._ready.set()
             elif kind == "stream_delta":
-                queue = self._stream_queues.get(str(message.get("id", "")))
+                with self._state_lock:
+                    queue = self._stream_queues.get(str(message.get("id", "")))
                 if queue is not None:
                     queue.append(message)
             elif kind in {"result", "error", "pong", "bye"}:
                 request_id = str(message.get("id", ""))
-                event = self._pending.pop(request_id, None)
+                with self._state_lock:
+                    event = self._pending.pop(request_id, None)
+                    if event is not None:
+                        self._results[request_id] = message
                 if event is not None:
-                    self._results[request_id] = message
                     event.set()
-        # stdout 关闭 = worker 退出
+        # stdout 关闭 = worker 退出；必须唤醒所有等待中的请求，否则会干等 1800s 超时
         self._ready.clear()
+        code = proc.poll()
         if self._last_error == "":
-            code = proc.poll()
             self._last_error = f"worker 进程已退出（exit={code}）"
+        err_message = self._last_error
+        with self._state_lock:
+            pending_items = list(self._pending.items())
+            self._pending.clear()
+            for req_id, ev in pending_items:
+                self._results[req_id] = {
+                    "type": "error",
+                    "id": req_id,
+                    "code": "WORKER_EXITED",
+                    "message": err_message,
+                    "hint": "R2T2 worker 进程已意外退出（常见原因：显存不足或权重损坏）。查看服务日志后调用 unload 重试。",
+                }
+                ev.set()
 
     def _send(self, payload: dict) -> None:
         if not self.alive or self._proc is None or self._proc.stdin is None:
@@ -182,22 +199,36 @@ class R2T2Manager:
         request_id = payload.setdefault("id", uuid.uuid4().hex[:12])
         self._spawn()
         event = threading.Event()
-        self._pending[request_id] = event
+        with self._state_lock:
+            if not self.alive:
+                raise WorkerError(
+                    "WORKER_EXITED",
+                    self._last_error or "R2T2 worker 进程已退出",
+                    "调用 unload 后重试；若反复出现，查看服务日志。",
+                )
+            self._pending[request_id] = event
         try:
             self._send(payload)
+            if not self.alive:
+                with self._state_lock:
+                    result = self._results.pop(request_id, None)
+                if result and result.get("type") == "error":
+                    raise WorkerError(str(result.get("code", "WORKER_EXITED")), str(result.get("message", "")), str(result.get("hint", "")))
             if not event.wait(timeout):
                 raise WorkerError(
                     "WORKER_TIMEOUT",
                     f"worker 在 {timeout}s 内未返回结果",
                     "长音频请分段转写；若 worker 已卡死，unload 后重试。",
-                    )
-            result = self._results.pop(request_id, {})
+                )
+            with self._state_lock:
+                result = self._results.pop(request_id, {})
             if result.get("type") == "error":
                 raise WorkerError(str(result.get("code", "WORKER_ERROR")), str(result.get("message", "")), str(result.get("hint", "")))
             return result
         finally:
-            self._pending.pop(request_id, None)
-            self._results.pop(request_id, None)
+            with self._state_lock:
+                self._pending.pop(request_id, None)
+                self._results.pop(request_id, None)
 
     # ------------------------------------------------------------------ 对外动作
 
@@ -219,9 +250,16 @@ class R2T2Manager:
         request_id = uuid.uuid4().hex[:12]
         self._spawn()
         queue: list = []
-        self._stream_queues[request_id] = queue
         event = threading.Event()
-        self._pending[request_id] = event
+        with self._state_lock:
+            if not self.alive:
+                raise WorkerError(
+                    "WORKER_EXITED",
+                    self._last_error or "R2T2 worker 进程已退出",
+                    "调用 unload 后重试；若反复出现，查看服务日志。",
+                )
+            self._stream_queues[request_id] = queue
+            self._pending[request_id] = event
         try:
             self._send({"type": "stream_transcribe", "id": request_id, "path": path, "language": language, "chunk_ms": chunk_ms})
             deadline = time.monotonic() + REQUEST_TIMEOUT_SEC
@@ -230,17 +268,21 @@ class R2T2Manager:
                     yield queue.pop(0)
                 if event.is_set():
                     break
+                if not self.alive:
+                    break
                 if time.monotonic() > deadline:
                     raise WorkerError("WORKER_TIMEOUT", f"流式转写超过 {REQUEST_TIMEOUT_SEC}s 未完成", "长音频请分段。")
                 time.sleep(0.05)
-            result = self._results.pop(request_id, {})
+            with self._state_lock:
+                result = self._results.pop(request_id, {})
             if result.get("type") == "error":
                 raise WorkerError(str(result.get("code", "WORKER_ERROR")), str(result.get("message", "")), str(result.get("hint", "")))
             yield {"type": "result", **{k: v for k, v in result.items() if k not in {"type", "id"}}}
         finally:
-            self._stream_queues.pop(request_id, None)
-            self._pending.pop(request_id, None)
-            self._results.pop(request_id, None)
+            with self._state_lock:
+                self._stream_queues.pop(request_id, None)
+                self._pending.pop(request_id, None)
+                self._results.pop(request_id, None)
 
     def unload(self) -> dict[str, Any]:
         self._ready.clear()

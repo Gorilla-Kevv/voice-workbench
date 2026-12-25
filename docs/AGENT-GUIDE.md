@@ -88,6 +88,7 @@ curl -s -X POST http://127.0.0.1:8787/api/sovits/v1/engines/unload
 curl -s -X POST http://127.0.0.1:8787/api/indextts/v1/unload
 curl -s -X POST http://127.0.0.1:8787/api/irodori/v1/unload
 curl -s -X POST http://127.0.0.1:8787/api/gsv5/v1/unload
+curl -s -X POST http://127.0.0.1:8787/api/cosyvoice/v1/unload
 curl -s -X POST http://127.0.0.1:8787/api/netease/v1/confucius/unload
 curl -s -X POST http://127.0.0.1:8787/api/netease/v1/r2t2/unload
 ```
@@ -180,6 +181,7 @@ curl -s -X POST "http://127.0.0.1:8787/api/voicelib?name=demo&prompt_text=%E5%8F
 | confucius4-tts / indextts-2.5 | ✗ | ✓ `ref_path` | 传 voice_id 时网关折算成路径 |
 | irodori-tts | ✓ `voice_id` | ✓ `ref_path` | 也支持 `params.speaker_id` |
 | gpt-sovits-v5 | ✓ `voice_id` | ✓ `ref_path` | 裸路径必须带 `params.prompt_text/prompt_lang` |
+| cosyvoice3-tts | ✓ `voice_id` | ✓ `ref_path` | `zero_shot` 需 `prompt_text`（voice_id 自带），`cross_lingual`/`instruct2` 无需 |
 | mimo | 预设音色或 data URI | ✗ | 见 `params.mode` |
 
 常用引擎参数（白名单，更多见 `capabilities[].extra_params`）：

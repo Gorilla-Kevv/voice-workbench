@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import base64
 import io
+import os
 import time
 import wave
 from pathlib import Path
@@ -46,12 +47,18 @@ def create_app(settings: Settings) -> FastAPI:
         return JSONResponse(status_code=exc.status, content=exc.to_body())
 
     @app.get("/health")
-    async def health():
+    def health():
         status = ENGINE.status()
         return {
             "ok": True,
             "service": "gsv5",
+            "pid": os.getpid(),
             "loaded": status["loaded"],
+            "vram": {
+                "free_mb": status.get("vram_free_mb"),
+                "total_mb": None,
+                "source": "nvidia-smi",
+            },
             "engine": status,
             "weights": SETTINGS.weights_ready(),
             "variants": list(VARIANTS),
@@ -59,7 +66,7 @@ def create_app(settings: Settings) -> FastAPI:
         }
 
     @app.get("/v1/catalog")
-    async def catalog():
+    def catalog():
         variants_info = [
             {
                 "id": v,
@@ -78,20 +85,20 @@ def create_app(settings: Settings) -> FastAPI:
         }
 
     @app.post("/v1/warmup")
-    async def warmup(payload: dict = Body(default={})):
+    def warmup(payload: dict = Body(default={})):
         variant = payload.get("variant") or SETTINGS.default_variant
         res = ENGINE.load(variant)
         return {"ok": True, **res}
 
     @app.post("/v1/unload")
-    async def unload():
+    def unload():
         res = ENGINE.unload()
         return {"ok": True, **res}
 
     @app.post("/v1/synth")
-    async def synth(payload: dict = Body(...)):
+    def synth(payload: dict = Body(...)):
         variant = payload.get("variant") or ENGINE.loaded_variant or SETTINGS.default_variant
-        if not ENGINE.loaded_variant:
+        if ENGINE.loaded_variant != variant:
             ENGINE.load(variant)
 
         ref_voice = payload.get("ref_voice")
@@ -140,7 +147,7 @@ def create_app(settings: Settings) -> FastAPI:
         }
 
     @app.post("/v1/voices/probe")
-    async def voices_probe(ids: list[str] = Body(default=[])):
+    def voices_probe(ids: list[str] = Body(default=[])):
         result = {}
         for voice_id in ids:
             try:

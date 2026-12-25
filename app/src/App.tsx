@@ -12,7 +12,6 @@ import { useTheme } from '@/hooks/useTheme';
 import { api } from '@/lib/api';
 import { FALLBACK_PRESET_VOICES, MODE_META } from '@/lib/constants';
 import type { RequestError } from '@/lib/errors';
-import { getProvider } from '@/lib/providers/registry';
 import { neteaseApi } from '@/lib/netease';
 import { indexttsApi } from '@/lib/indextts';
 import { irodoriApi } from '@/lib/irodori';
@@ -106,7 +105,7 @@ const PAGE_META: Record<NavKey, { title: string; description: string }> = {
   },
   'netease-asr': {
     title: '网易 · 流式转写',
-    description: 'Confucius4-R2T2 · append-only 真流式识别（开发中：Windows 上依赖 vLLM，暂不可用）',
+    description: 'Confucius4-R2T2 · append-only 真流式识别（需独立配置 R2T2/vLLM 推理环境）',
   },
   'indextts-tts': {
     title: 'IndexTTS · 零样本合成',
@@ -250,9 +249,9 @@ function App() {
     [addHistory],
   );
 
-  const presetController = useSynthesis({ onSuccess: handleSuccess });
-  const designController = useSynthesis({ onSuccess: handleSuccess });
-  const cloneController = useSynthesis({ onSuccess: handleSuccess });
+  const presetController = useSynthesis({ onSuccess: handleSuccess, storageKey: 'synthesis-preset' });
+  const designController = useSynthesis({ onSuccess: handleSuccess, storageKey: 'synthesis-design' });
+  const cloneController = useSynthesis({ onSuccess: handleSuccess, storageKey: 'synthesis-clone' });
 
   // 拉取站点信息与预置音色（云端链路，一次即可）
   useEffect(() => {
@@ -282,6 +281,7 @@ function App() {
 
     const probe = async () => {
       let healthy = false;
+      let supervisorEnabled = true;
       // netease 两态由独立的探活循环维护，这里只占位（false 路径同样要给全字段）
       let nextModules: ModuleStates = {
         rvc: 'offline', svc: 'offline', asr: 'offline',
@@ -292,10 +292,9 @@ function App() {
         // 1. 先问 supervisor：用户到底要不要这个服务（这里三块卡 rvc/svc/asr 共享）
         const supervisor = await localServiceApi.state();
         if (cancelled) return;
+        supervisorEnabled = supervisor.enabled;
         if (!supervisor.enabled) {
-          // 用户在设置里关了 GPT-SoVITS —— trainer 关停会有短暂的过程，
-          // 但设置开关是用户意图的最终源。即便 trainer 还活着（race 或外部实例），
-          // 也不能让侧栏继续报「已就绪」。
+          // 用户在设置里关了 GPT-SoVITS —— 直接进入慢速复查，不再 3s 高频轮询 90 秒
           setSovitsState('offline');
           nextModules = { ...nextModules, rvc: 'offline', svc: 'offline', asr: 'offline' };
         } else {
@@ -343,6 +342,12 @@ function App() {
         return;
       }
 
+      if (!supervisorEnabled) {
+        setSovitsState('offline');
+        timer = window.setTimeout(probe, SOVITS_SLOW_RETRY_MS);
+        return;
+      }
+
       // 计时从页面挂载算起：页面已经开了很久才失联，直接判离线，
       // 不必再审一遍「是不是还在冷启动」。
       if (Date.now() - startedAt >= SOVITS_FAST_WINDOW_MS) {
@@ -377,7 +382,7 @@ function App() {
     const probe = async () => {
       let nextTts: ModuleState = 'offline';
       let nextAsr: ModuleState = 'offline';
-      let allReady = false;
+      let shouldSlowPoll = false;
       try {
         // 1. 先问 supervisor：用户到底要不要这个服务
         const supervisor = await runtimeServiceApi.state('netease');
@@ -391,12 +396,12 @@ function App() {
               ? 'ready'
               : 'incomplete';
           nextAsr = health.engines.r2t2.installed ? 'ready' : 'incomplete';
-          allReady = nextTts === 'ready' && nextAsr === 'ready';
+          // TTS 主服务就绪即降频复查，不因 R2T2 未装而 3s 高频空打
+          shouldSlowPoll = nextTts === 'ready';
         } else {
-          // enabled=false：用户在设置里关了。即便端口上还有外部实例残留，
-          // 也不能让侧栏骗人。下次设置 toggle 会通过 service-enabled-changed 事件立刻通知这里重探。
           nextTts = 'offline';
           nextAsr = 'offline';
+          shouldSlowPoll = true;
         }
       } catch {
         // 服务没启动或 supervisor 也够不到：保持 offline
@@ -404,9 +409,8 @@ function App() {
       if (cancelled) return;
       setModuleStates((prev) => ({ ...prev, neteaseTts: nextTts, neteaseAsr: nextAsr }));
 
-      if (allReady) {
-        // 就绪后降频复查：服务可能中途死掉（显存被挤、被手动关），只探一次会假绿
-        timer = window.setTimeout(probe, SOVITS_READY_POLL_MS);
+      if (shouldSlowPoll) {
+        timer = window.setTimeout(probe, nextTts === 'ready' ? SOVITS_READY_POLL_MS : SOVITS_SLOW_RETRY_MS);
         return;
       }
       const wait = Date.now() - startedAt < SOVITS_FAST_WINDOW_MS ? SOVITS_FAST_RETRY_MS : SOVITS_SLOW_RETRY_MS;
@@ -432,9 +436,11 @@ function App() {
 
     const probe = async () => {
       let nextState: ModuleState = 'offline';
+      let enabled = true;
       try {
         const supervisor = await runtimeServiceApi.state('indextts');
         if (cancelled) return;
+        enabled = supervisor.enabled;
         if (supervisor.enabled) {
           const indexttsHealth = await indexttsApi.health();
           if (cancelled) return;
@@ -448,8 +454,8 @@ function App() {
       if (cancelled) return;
       setModuleStates((prev) => ({ ...prev, indexttsTts: nextState }));
 
-      if (nextState === 'ready') {
-        timer = window.setTimeout(probe, SOVITS_READY_POLL_MS);
+      if (nextState === 'ready' || !enabled) {
+        timer = window.setTimeout(probe, nextState === 'ready' ? SOVITS_READY_POLL_MS : SOVITS_SLOW_RETRY_MS);
         return;
       }
       const wait = Date.now() - startedAt < SOVITS_FAST_WINDOW_MS ? SOVITS_FAST_RETRY_MS : SOVITS_SLOW_RETRY_MS;
@@ -474,9 +480,11 @@ function App() {
 
     const probe = async () => {
       let nextState: ModuleState = 'offline';
+      let enabled = true;
       try {
         const supervisor = await runtimeServiceApi.state('irodori');
         if (cancelled) return;
+        enabled = supervisor.enabled;
         if (supervisor.enabled) {
           const irodoriHealth = await irodoriApi.health();
           if (cancelled) return;
@@ -488,8 +496,8 @@ function App() {
       if (cancelled) return;
       setModuleStates((prev) => ({ ...prev, irodoriTts: nextState }));
 
-      if (nextState === 'ready') {
-        timer = window.setTimeout(probe, SOVITS_READY_POLL_MS);
+      if (nextState === 'ready' || !enabled) {
+        timer = window.setTimeout(probe, nextState === 'ready' ? SOVITS_READY_POLL_MS : SOVITS_SLOW_RETRY_MS);
         return;
       }
       const wait = Date.now() - startedAt < SOVITS_FAST_WINDOW_MS ? SOVITS_FAST_RETRY_MS : SOVITS_SLOW_RETRY_MS;
@@ -512,9 +520,11 @@ function App() {
 
     const probe = async () => {
       let nextState: ModuleState = 'offline';
+      let enabled = true;
       try {
         const supervisor = await runtimeServiceApi.state('gsv5');
         if (cancelled) return;
+        enabled = supervisor.enabled;
         if (supervisor.enabled) {
           const gsv5Health = await gsv5Api.health();
           if (cancelled) return;
@@ -527,8 +537,8 @@ function App() {
       if (cancelled) return;
       setModuleStates((prev) => ({ ...prev, gsv5Tts: nextState }));
 
-      if (nextState === 'ready') {
-        timer = window.setTimeout(probe, SOVITS_READY_POLL_MS);
+      if (nextState === 'ready' || !enabled) {
+        timer = window.setTimeout(probe, nextState === 'ready' ? SOVITS_READY_POLL_MS : SOVITS_SLOW_RETRY_MS);
         return;
       }
       const wait = Date.now() - startedAt < SOVITS_FAST_WINDOW_MS ? SOVITS_FAST_RETRY_MS : SOVITS_SLOW_RETRY_MS;
@@ -551,9 +561,11 @@ function App() {
 
     const probe = async () => {
       let nextState: ModuleState = 'offline';
+      let enabled = true;
       try {
         const supervisor = await runtimeServiceApi.state('cosyvoice');
         if (cancelled) return;
+        enabled = supervisor.enabled;
         if (supervisor.enabled) {
           const cosyvoiceHealth = await cosyvoiceApi.health();
           if (cancelled) return;
@@ -565,8 +577,8 @@ function App() {
       if (cancelled) return;
       setModuleStates((prev) => ({ ...prev, cosyvoiceTts: nextState }));
 
-      if (nextState === 'ready') {
-        timer = window.setTimeout(probe, SOVITS_READY_POLL_MS);
+      if (nextState === 'ready' || !enabled) {
+        timer = window.setTimeout(probe, nextState === 'ready' ? SOVITS_READY_POLL_MS : SOVITS_SLOW_RETRY_MS);
         return;
       }
       const wait = Date.now() - startedAt < SOVITS_FAST_WINDOW_MS ? SOVITS_FAST_RETRY_MS : SOVITS_SLOW_RETRY_MS;
@@ -606,18 +618,17 @@ function App() {
 
   const header = useMemo(() => {
     const meta = PAGE_META[active];
-    const provider = getProvider(settings.providerId);
     const mode = NAV_TO_MODE[active];
     const model = mode
-      ? settings.providerId === 'mimo'
-        ? MODE_META[mode].model
-        : `${provider.name} · ${provider.defaultModel}`
+      ? MODE_META[mode].model
       : active === 'history'
         ? '/v1/jobs + /api/models + IndexedDB'
         : active === 'training'
           ? '本地 GPU 训练'
-          : active === 'batch' || active === 'voices'
+          : active === 'batch'
             ? '本地 GPT-SoVITS'
+            : active === 'voices'
+              ? '跨模型共享音色库 · voicelib/'
         : active === 'rvc'
           ? '本地 RVC · vendor/rvc'
           : active === 'svc'
@@ -640,7 +651,7 @@ function App() {
                             ? 'CosyVoice3 · cosyvoice 本地'
                             : '客户端配置';
     return { ...meta, model };
-  }, [active, settings.providerId]);
+  }, [active]);
 
   const maxTextLength = health?.limits.maxTextLength ?? 3000;
 

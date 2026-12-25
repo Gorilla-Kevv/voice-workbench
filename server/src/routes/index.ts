@@ -43,6 +43,15 @@ function hostMemory() {
 }
 
 apiRouter.get('/health', async (_req, res) => {
+  const [netease, indextts, irodori, gsv5, cosyvoice] = await Promise.all([
+    neteaseSummary(),
+    indexttsSummary(),
+    irodoriSummary(),
+    gsv5Summary(),
+    cosyvoiceSummary(),
+  ]);
+  const sovits = sovitsSummary();
+
   res.json({
     ok: true,
     data: {
@@ -59,20 +68,20 @@ apiRouter.get('/health', async (_req, res) => {
         synthsPerMinute: config.rateLimit.synthMax,
       },
       /** GPT-SoVITS 本地服务状态（未启动时 reachable=false，前端据此提示） */
-      sovits: sovitsSummary(),
+      sovits,
       /** 网易模块（opt-in，未启动是常态） */
-      netease: await neteaseSummary(),
+      netease,
       /** IndexTTS（按需启动，未启动是常态） */
-      indextts: await indexttsSummary(),
+      indextts,
       /** Irodori（按需启动的日语模块，未启动是常态） */
-      irodori: await irodoriSummary(),
+      irodori,
       /** GPT-SoVITS v5（按需启动的新一代底模，未启动是常态） */
-      gsv5: await gsv5Summary(),
+      gsv5,
       /** CosyVoice3（按需启动的方言/多语种模块，未启动是常态） */
-      cosyvoice: await cosyvoiceSummary(),
+      cosyvoice,
       providers: {
         mimo: { available: true, requiresKey: !config.mimoApiKey },
-        'gpt-sovits': { available: sovitsSummary().reachable },
+        'gpt-sovits': { available: sovits.reachable },
       },
     },
   });
@@ -94,4 +103,23 @@ apiRouter.use('/preload', generalLimiter, preloadRouter);
 apiRouter.get('/capabilities', generalLimiter, capabilitiesHandler);
 apiRouter.use('/open', generalLimiter, openRouter);
 
-logger.debug('API 路由已注册', { prefixes: ['/health', '/tts', '/voices', '/config', '/sovits', '/netease', '/open'] });
+logger.debug('API 路由已注册', {
+  prefixes: [
+    '/health',
+    '/tts',
+    '/voices',
+    '/config',
+    '/resources',
+    '/preload',
+    '/capabilities',
+    '/open',
+    '/sovits',
+    '/netease',
+    '/indextts',
+    '/irodori',
+    '/gsv5',
+    '/cosyvoice',
+    '/voicelib',
+    '/models',
+  ],
+});

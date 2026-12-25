@@ -128,8 +128,8 @@
   5. 用户侧真机走查 #1~#5（阶段 49 之后显存已空出来，随时可跑）＋ 阶段 44 训练卡的浏览器走查；
   6. **gsv5 门槛回填**：实测冷进程峰值净增 4039MB > 现值 3584 → 按坑 79 回填 4096，
      同步 preload 账本 / 前端兜底常量 / `verify_vram_gates.py` V3 三处（阶段 49 发现）；
-  7. **CosyVoice3 真机冒烟**：卡在权重未下载（约 3.6GB，用户 11.05 叫停）——**恢复下载前必须征得同意**；
-  7. 备选立项：P4 网易微调（要改上游硬编码，不确定性大，§4.4）、
+  7. ~~CosyVoice3 真机冒烟~~ **已完成（阶段 49补，2026-11-10）**：12/12 权重（5.05GB）已下载校验，三模式真机冒烟通过（RTF 4.5~6.2）；
+  8. 备选立项：P4 网易微调（要改上游硬编码，不确定性大，§4.4）、
      app/ 主前端与知识总簿的视觉谱系对齐评估（阶段 42 候选）。P5 已随阶段 44 完成。
 - 已否决路线：GPT-SoVITS 整体迁移 Genie-TTS（阶段 27）；dots.tts 试点（阶段 28）；R2T2 流式（上游写死 vLLM-only，平台不可行）。
 
@@ -650,11 +650,8 @@
 - （原始发现）SenseVoice 输出带 `😔` 情绪标记：`rich_transcription_postprocess` 的副产物，worker 没剥。
   转写结果当参考文本/字幕时会混进表情。**是否在 worker 侧过滤（或单开 `emotion` 字段）需要产品决策**，
   本轮只写进 `docs/ASR.md` §7/§8.5，未改代码。
-- **CosyVoice3 仍缺权重**：`cosyvoice/models/Fun-CosyVoice3-0.5B/` 不存在，`available=false`；
-  恢复下载（约 3.6GB）**必须先征得用户同意**，本轮未动网络。
-- **既有 lint 债未清**：`cd app && npx eslint src` 有 **13 个错误**，全部落在本轮未改动的 11 个文件
-  （`react-refresh/only-export-components` ×7、`useHistory` 渲染期读 ref、`useRecorder` 无用表达式等）；
-  对本次未提交改动的 39 个 app 文件单独 lint 为 0 错。建议单开票处理。
+- **CosyVoice3 权重已就位（2026-11-10 阶段 49补）**：`cosyvoice/models/Fun-CosyVoice3-0.5B/` 12 项 / 5.05GB 校验通过，三模式真机冒烟通过（见阶段 49补）。
+- **既有 lint 债已清零（审计整改 Phase 3）**：已清理 33 个未引用 shadcn 模板文件并修复全部业务 lint 错误/警告，`npm --prefix app run lint` 归零。
 - **阶段 45~49 已入库并推送**（2026-11-09，使用者要求）：`9c9abbf` 实现（92 文件）→ `689a246`
   文档与知识库（14 文件）→ `b42a60a` `.tmp` 回归锁入库（31 份脚本）。`origin/feature/vc-svc`
   已同步到 `b42a60a`；工作区只剩 `.tmp` 的本地数据（bench 音频、venv、日志、证据 JSON）与

@@ -95,7 +95,11 @@ export interface FocusReport {
 
 async function callRelease(base: string, path: string, timeoutMs = 30_000): Promise<void> {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
   try {
     const response = await fetch(`${base}${path}`, {
       method: 'POST',
@@ -108,6 +112,11 @@ async function callRelease(base: string, path: string, timeoutMs = 30_000): Prom
       const text = (await response.text()).slice(0, 200);
       throw new Error(`HTTP ${response.status} ${text}`);
     }
+  } catch (error) {
+    if (timedOut) {
+      throw new Error(`ARBITER_TIMEOUT: 卸载超时（${timeoutMs}ms）`);
+    }
+    throw error;
   } finally {
     clearTimeout(timer);
   }
@@ -125,8 +134,8 @@ async function releaseService(service: ServiceName): Promise<{ released: string[
       released.push(`${service}${path}`);
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);
-      // 服务没起 / 连不上：不算错误，只是「本来就没占着」
-      if (/fetch failed|ECONNREFUSED|abort/i.test(reason)) {
+      // 只有真正连不上才视为「服务未运行」；超时（ARBITER_TIMEOUT）必须如实记入 failed
+      if (/fetch failed|ECONNREFUSED|EHOSTUNREACH/i.test(reason)) {
         logger.debug('仲裁：服务未运行，无需卸载', { service, path });
         continue;
       }
@@ -149,64 +158,77 @@ const HEARTBEAT_MS = 15_000;
 
 class ResourceArbiter {
   private hold: FocusHold | null = null;
+  private generation = 0;
+  private opQueue: Promise<unknown> = Promise.resolve();
+
+  private enqueue<T>(task: () => Promise<T>): Promise<T> {
+    const next = this.opQueue.then(task, task);
+    this.opQueue = next.catch(() => undefined);
+    return next;
+  }
 
   /**
    * 把资源集中给某个引擎：卸载**另一端**服务上的全部模型，
    * 并在持有期内周期性复检（防止对面又被别的请求拉起来）。
    */
-  async focus(engine: FocusEngine, holdSeconds = 600): Promise<FocusReport> {
-    const service = serviceOf(engine);
-    const others = ALL_SERVICES.filter((s) => s !== service);
+  focus(engine: FocusEngine, holdSeconds = 600): Promise<FocusReport> {
+    return this.enqueue(async () => {
+      // 先作废上一代心跳，杜绝新 focus 执行期间被旧心跳误卸载
+      this.disarm();
+      const service = serviceOf(engine);
+      const others = ALL_SERVICES.filter((s) => s !== service);
 
-    const released: string[] = [];
-    const failed: FocusReport['failed'] = [];
-    for (const other of others) {
-      const result = await releaseService(other);
-      released.push(...result.released);
-      failed.push(...result.failed);
-    }
+      const released: string[] = [];
+      const failed: FocusReport['failed'] = [];
+      for (const other of others) {
+        const result = await releaseService(other);
+        released.push(...result.released);
+        failed.push(...result.failed);
+      }
 
-    // 目标服务内部也要排他：网易的 TTS / ASR 二选一（它的 engine_lock 在 acquire 时也会做，
-    // 这里提前做一次，好让「另一端」彻底空出来）
-    if (service === 'netease') {
-      const inner = engine === 'netease-tts' ? '/v1/r2t2/unload' : '/v1/confucius/unload';
-      try {
-        await callRelease(assertOwnService('netease'), inner);
-        released.push(`netease${inner}`);
-      } catch (error) {
-        const reason = error instanceof Error ? error.message : String(error);
-        if (!/fetch failed|ECONNREFUSED|abort/i.test(reason)) {
-          failed.push({ target: `netease${inner}`, reason });
+      // 目标服务内部也要排他：网易的 TTS / ASR 二选一
+      if (service === 'netease') {
+        const inner = engine === 'netease-tts' ? '/v1/r2t2/unload' : '/v1/confucius/unload';
+        try {
+          await callRelease(assertOwnService('netease'), inner);
+          released.push(`netease${inner}`);
+        } catch (error) {
+          const reason = error instanceof Error ? error.message : String(error);
+          if (!/fetch failed|ECONNREFUSED|EHOSTUNREACH/i.test(reason)) {
+            failed.push({ target: `netease${inner}`, reason });
+          }
         }
       }
-    }
 
-    const targetReachable = await this.ping(assertOwnService(service));
+      const targetReachable = await this.ping(assertOwnService(service));
 
-    this.arm(engine, service, holdSeconds);
+      this.arm(engine, service, holdSeconds);
 
-    logger.info('资源仲裁：已把资源集中给单一模型', {
-      engine,
-      service,
-      released,
-      holdSeconds,
+      logger.info('资源仲裁：已把资源集中给单一模型', {
+        engine,
+        service,
+        released,
+        holdSeconds,
+      });
+
+      return { engine, service, released, failed, targetReachable };
     });
-
-    return { engine, service, released, failed, targetReachable };
   }
 
   /** 全停：所有自有服务的模型都卸掉（不留任何常驻） */
-  async releaseAll(): Promise<FocusReport> {
-    this.disarm();
-    const released: string[] = [];
-    const failed: FocusReport['failed'] = [];
-    for (const service of ALL_SERVICES) {
-      const result = await releaseService(service);
-      released.push(...result.released);
-      failed.push(...result.failed);
-    }
-    logger.info('资源仲裁：已释放本系统内全部常驻模型', { released });
-    return { engine: 'sovits', service: 'sovits', released, failed, targetReachable: false };
+  releaseAll(): Promise<FocusReport> {
+    return this.enqueue(async () => {
+      this.disarm();
+      const released: string[] = [];
+      const failed: FocusReport['failed'] = [];
+      for (const service of ALL_SERVICES) {
+        const result = await releaseService(service);
+        released.push(...result.released);
+        failed.push(...result.failed);
+      }
+      logger.info('资源仲裁：已释放本系统内全部常驻模型', { released });
+      return { engine: 'sovits', service: 'sovits', released, failed, targetReachable: false };
+    });
   }
 
   status(): { engine: FocusEngine | null; service: ServiceName | null; remainSec: number } {
@@ -223,22 +245,28 @@ class ResourceArbiter {
   private arm(engine: FocusEngine, service: ServiceName, holdSeconds: number): void {
     this.disarm();
     if (holdSeconds <= 0) return;
+    const myGen = this.generation;
     const until = Date.now() + holdSeconds * 1000;
-    // 心跳：持有期内反复确认另一端没被重新拉起来。
-    // 只调自有服务的卸载接口，不做任何进程级操作。
+    // 心跳：持有期内反复确认另一端没被重新拉起来；代际变化立即停手，避免反杀新目标
     const timer = setInterval(() => {
-      if (Date.now() > until) {
-        this.disarm();
+      if (myGen !== this.generation || Date.now() > until) {
+        if (myGen === this.generation) this.disarm();
         return;
       }
       const others = ALL_SERVICES.filter((s) => s !== service);
-      void Promise.all(others.map((other) => releaseService(other))).catch(() => undefined);
+      void (async () => {
+        for (const other of others) {
+          if (myGen !== this.generation) return;
+          await releaseService(other).catch(() => undefined);
+        }
+      })();
     }, HEARTBEAT_MS);
     timer.unref?.();
     this.hold = { engine, service, until, timer };
   }
 
   private disarm(): void {
+    this.generation += 1;
     if (!this.hold) return;
     if (this.hold.timer) clearInterval(this.hold.timer);
     this.hold = null;

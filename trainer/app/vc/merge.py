@@ -37,6 +37,26 @@ def _read_ckpt(path: Path) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     return ckpt, weight
 
 
+def _check_compatible_loaded(ckpts: Sequence[Dict[str, Any]]) -> Tuple[bool, str]:
+    """判断已加载的一组 checkpoint 是否架构一致。返回 (是否兼容, 原因)。"""
+    if len(ckpts) < 2:
+        return False, "至少需要两个模型"
+    signatures = [
+        json.dumps(
+            {
+                "config": list(ckpt.get("config") or []),
+                "version": str(ckpt.get("version", "v1")),
+                "f0": bool(ckpt.get("f0", 1)),
+            },
+            sort_keys=True,
+        )
+        for ckpt in ckpts
+    ]
+    if len(set(signatures)) != 1:
+        return False, "模型架构不一致（版本 / 采样率 / 是否带 F0 不同），无法融合"
+    return True, ""
+
+
 def check_compatible(paths: Sequence[Path]) -> Tuple[bool, str]:
     """判断一组模型能不能互相融合。返回 (是否兼容, 原因)。
 
@@ -45,21 +65,8 @@ def check_compatible(paths: Sequence[Path]) -> Tuple[bool, str]:
     """
     if len(paths) < 2:
         return False, "至少需要两个模型"
-    signatures = []
-    for path in paths:
-        ckpt, _ = _read_ckpt(path)
-        signature = json.dumps(
-            {
-                "config": list(ckpt.get("config") or []),
-                "version": str(ckpt.get("version", "v1")),
-                "f0": bool(ckpt.get("f0", 1)),
-            },
-            sort_keys=True,
-        )
-        signatures.append(signature)
-    if len(set(signatures)) != 1:
-        return False, "模型架构不一致（版本 / 采样率 / 是否带 F0 不同），无法融合"
-    return True, ""
+    ckpts = [_read_ckpt(path)[0] for path in paths]
+    return _check_compatible_loaded(ckpts)
 
 
 def merge_models(
@@ -76,22 +83,24 @@ def merge_models(
     for path in paths:
         if not path.is_file():
             raise ValueError("模型文件不存在：%s" % path)
-    ok, reason = check_compatible(paths)
+
+    # 每个模型只反序列化一次，避免在参数 key 循环内重复 torch.load
+    loaded = [_read_ckpt(path) for path in paths]
+    ok, reason = _check_compatible_loaded([ckpt for ckpt, _ in loaded])
     if not ok:
         raise ValueError(reason)
 
     total = float(sum(float(w) for w in weights)) or 1.0
     ratios = [float(w) / total for w in weights]
 
-    base_ckpt, base_weight = _read_ckpt(paths[0])
+    base_ckpt, base_weight = loaded[0]
     merged: Dict[str, Any] = {}
     for key, value in base_weight.items():
         if not torch.is_tensor(value):
             merged[key] = value
             continue
         accumulator = value.to(torch.float32) * ratios[0]
-        for path, ratio in zip(paths[1:], ratios[1:]):
-            _, weight = _read_ckpt(path)
+        for (_ckpt, weight), ratio in zip(loaded[1:], ratios[1:]):
             other = weight.get(key)
             if other is None or not torch.is_tensor(other) or other.shape != value.shape:
                 # 形状不一致（典型是 emb_g.weight 的说话人数不同）：取最小的公共部分

@@ -6,9 +6,14 @@ health 里的可读信息，而不是启动崩溃（与 irodori/netEase 同一�
 
 from __future__ import annotations
 
+import threading
+import time
 from typing import Optional
 
 _STATE: dict = {"checked": False, "torch": False, "cuda": False, "error": "", "device": None}
+_SMI_LOCK = threading.Lock()
+_SMI_TTL_S = 2.0
+_SMI_CACHE: dict = {"ts": 0.0, "value": None}
 
 
 def probe() -> dict:
@@ -52,7 +57,13 @@ def compute_capability() -> Optional[list[int]]:
         return None
 
 
-def _nvidia_smi_mb() -> Optional[tuple[int, int]]:
+def _nvidia_smi_mb(*, force: bool = False) -> Optional[tuple[int, int]]:
+    now = time.monotonic()
+    with _SMI_LOCK:
+        if not force and _SMI_CACHE["ts"] > 0.0 and (now - _SMI_CACHE["ts"]) < _SMI_TTL_S:
+            return _SMI_CACHE["value"]
+
+    value: Optional[tuple[int, int]] = None
     try:
         import subprocess  # noqa: PLC0415
 
@@ -61,17 +72,22 @@ def _nvidia_smi_mb() -> Optional[tuple[int, int]]:
             capture_output=True,
             text=True,
             timeout=10,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
-        if result.returncode != 0:
-            return None
-        first = result.stdout.strip().splitlines()[0]
-        free, total = (int(float(part)) for part in first.split(",")[:2])
-        return free, total
+        if result.returncode == 0:
+            first = result.stdout.strip().splitlines()[0]
+            free, total = (int(float(part)) for part in first.split(",")[:2])
+            value = (free, total)
     except Exception:  # pragma: no cover
-        return None
+        value = None
+
+    with _SMI_LOCK:
+        _SMI_CACHE["ts"] = time.monotonic()
+        _SMI_CACHE["value"] = value
+    return value
 
 
-def vram_mb() -> Optional[dict[str, int]]:
+def vram_mb(*, force: bool = False) -> Optional[dict[str, int]]:
     """当前显卡的总量/空闲显存（MB）。WDDM 下 `free_mb` 以 nvidia-smi 为准。"""
     info = probe()
     if not info["cuda"]:
@@ -87,7 +103,7 @@ def vram_mb() -> Optional[dict[str, int]]:
     except Exception:  # pragma: no cover
         pass
 
-    smi = _nvidia_smi_mb()
+    smi = _nvidia_smi_mb(force=force)
     if smi is None:
         if torch_free is None or total is None:
             return None

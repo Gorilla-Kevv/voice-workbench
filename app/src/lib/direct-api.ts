@@ -278,7 +278,7 @@ export function splitText(text: string, target = SEGMENT_TARGET): string[] {
 /** 把首段的 (唱歌) / (风格) 标签继承到后续分段，避免风格丢失 */
 function inheritAudioTags(fullText: string, chunk: string, index: number): string {
   if (index === 0) return chunk;
-  const match = /^\s*[（(\[]([^）)\]]{1,60})[）)\]]/.exec(fullText);
+  const match = /^\s*[（([]\s*([^）)\]]{1,60})[）)\]]/.exec(fullText);
   return match ? `(${match[1]})${chunk}` : chunk;
 }
 

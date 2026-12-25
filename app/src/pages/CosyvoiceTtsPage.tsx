@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { AudioLines, Download, Flame, Languages, Loader2, Play, Sparkles } from 'lucide-react';
+import { AudioLines, Download, Flame, Languages, Loader2, Sparkles } from 'lucide-react';
 import { toast } from 'sonner';
 
 import { Button } from '@/components/ui/button';
@@ -10,6 +10,11 @@ import { Slider } from '@/components/ui/slider';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Textarea } from '@/components/ui/textarea';
 import { ErrorAlert } from '@/components/features/ErrorAlert';
+import { ResourceBudget } from '@/components/features/ResourceBudget';
+import { ResultStack, type ResultStackEntry } from '@/components/features/ResultStack';
+import { SlimAudioPlayer } from '@/components/features/SlimAudioPlayer';
+import { useResultStack } from '@/hooks/useResultStack';
+import { focusBeforeRun } from '@/lib/arbiter';
 import { RequestError } from '@/lib/errors';
 import { cosyvoiceApi } from '@/lib/cosyvoice';
 import { voiceApi } from '@/lib/voices';
@@ -43,6 +48,12 @@ function gb(mb: number | null | undefined): string {
  * 差异点：9 语言 + 18 中文方言 + 自然语言 instruct。页面把「方言」做成
  * 可点击的快捷指令（写进 instruct_text），而不是让用户背标签。
  */
+interface CosyvoiceResultItem {
+  result: CosyvoiceSynthResult;
+  audioUrl: string;
+  text: string;
+}
+
 export function CosyvoiceTtsPage() {
   const [catalog, setCatalog] = useState<CosyvoiceCatalog | null>(null);
   const [health, setHealth] = useState<CosyvoiceHealth | null>(null);
@@ -62,8 +73,10 @@ export function CosyvoiceTtsPage() {
   const [loading, setLoading] = useState(false);
   const [warming, setWarming] = useState(false);
   const [error, setError] = useState<RequestError | null>(null);
-  const [result, setResult] = useState<CosyvoiceSynthResult | null>(null);
-  const [audioUrl, setAudioUrl] = useState<string | null>(null);
+  const results = useResultStack<CosyvoiceResultItem>({
+    storageKey: 'cosyvoice-results',
+    onEvict: (item) => URL.revokeObjectURL(item.audioUrl),
+  });
 
   const refreshHealth = useCallback(async () => {
     const next = await cosyvoiceApi.health().catch(() => null);
@@ -95,12 +108,6 @@ export function CosyvoiceTtsPage() {
     };
   }, []);
 
-  useEffect(() => {
-    return () => {
-      if (audioUrl) URL.revokeObjectURL(audioUrl);
-    };
-  }, [audioUrl]);
-
   const selectedVoice = useMemo(
     () => voices.find((voice) => voice.id === voiceId) ?? null,
     [voices, voiceId],
@@ -113,13 +120,14 @@ export function CosyvoiceTtsPage() {
 
   const speedRange = catalog?.controls.speed ?? { min: 0.5, max: 2.0, default: 1.0 };
   const modeMeta = catalog?.modes.find((item) => item.id === mode) ?? null;
-  const needsPrompt = modeMeta?.requires_prompt_text ?? mode !== 'cross_lingual';
+  const needsPrompt = modeMeta?.requires_prompt_text ?? mode === 'zero_shot';
   const needsInstruct = modeMeta?.requires_instruct_text ?? mode === 'instruct2';
 
   const warmup = async () => {
     setWarming(true);
     setError(null);
     try {
+      await focusBeforeRun('cosyvoice-tts', 3600);
       await cosyvoiceApi.warmup();
       toast.success('CosyVoice3 已加载进显存');
       await refreshHealth();
@@ -180,11 +188,12 @@ export function CosyvoiceTtsPage() {
     setLoading(true);
     const startedAt = Date.now();
     try {
+      await focusBeforeRun('cosyvoice-tts', 3600);
       const next = await cosyvoiceApi.synthesize(payload);
-      setResult(next);
-      setAudioUrl((prev) => {
-        if (prev) URL.revokeObjectURL(prev);
-        return base64ToUrl(next.audio_base64);
+      results.push({
+        result: next,
+        audioUrl: base64ToUrl(next.audio_base64),
+        text: payload.text,
       });
       toast.success('合成完成', {
         description: `${next.duration_sec.toFixed(2)}s · RTF ${next.rtf ?? '—'} · 总耗时 ${((Date.now() - startedAt) / 1000).toFixed(1)}s`,
@@ -209,8 +218,41 @@ export function CosyvoiceTtsPage() {
   const ready = health?.weights.ready === true;
   const loaded = health?.loaded === true;
 
+  const resultEntries: ResultStackEntry[] = results.entries.map((entry) => ({
+    id: entry.id,
+    createdAt: entry.createdAt,
+    title: `${entry.item.result.mode}${entry.item.result.voice_name ? ` · ${entry.item.result.voice_name}` : ''}`,
+    subtitle: `${entry.item.result.duration_sec.toFixed(2)}s · RTF ${entry.item.result.rtf ?? '—'} · ${entry.item.result.sample_rate} Hz`,
+    summary: entry.item.text.slice(0, 60),
+    content: (
+      <div className="space-y-2.5">
+        <SlimAudioPlayer src={entry.item.audioUrl} hideDownload />
+        <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+          <span>语速 {entry.item.result.speed.toFixed(2)}×</span>
+          <span className="inline-flex items-center gap-1">
+            <Languages className="size-3.5" />
+            {entry.item.result.language ?? '自动'}
+          </span>
+          <a
+            className="inline-flex h-7 items-center gap-1 rounded-md border px-2.5 text-xs text-foreground hover:bg-muted"
+            href={entry.item.audioUrl}
+            download={`cosyvoice-${entry.createdAt}.wav`}
+          >
+            <Download className="size-3.5" />
+            下载 WAV
+          </a>
+        </div>
+        <code className="block truncate rounded bg-muted px-1.5 py-0.5 text-[11px] text-muted-foreground">
+          {entry.item.result.wav_path}
+        </code>
+      </div>
+    ),
+  }));
+
   return (
     <div className="space-y-4">
+      <ResourceBudget task="cosyvoice-tts" />
+
       <Card>
         <CardHeader className="flex flex-row flex-wrap items-start justify-between gap-3 pb-3">
           <div>
@@ -420,42 +462,19 @@ export function CosyvoiceTtsPage() {
         </CardContent>
       </Card>
 
-      {result && audioUrl ? (
-        <Card>
-          <CardHeader className="pb-3">
-            <CardTitle className="flex items-center gap-2 text-sm">
-              <Play className="size-4" />
-              合成结果
-            </CardTitle>
-          </CardHeader>
-          <CardContent className="space-y-3">
-            <audio controls src={audioUrl} className="w-full" />
-            <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted-foreground">
-              <span>时长 {result.duration_sec.toFixed(2)}s</span>
-              <span>RTF {result.rtf ?? '—'}</span>
-              <span>采样率 {result.sample_rate} Hz</span>
-              <span>模式 {result.mode}</span>
-              <span>语速 {result.speed.toFixed(2)}×</span>
-              {result.voice_name ? <span>音色 {result.voice_name}</span> : null}
-            </div>
-            <div className="flex flex-wrap items-center gap-2">
-              <a
-                className="inline-flex h-8 items-center gap-1.5 rounded-md border px-3 text-xs hover:bg-muted"
-                href={audioUrl}
-                download={`cosyvoice-${Date.now()}.wav`}
-              >
-                <Download className="size-3.5" />
-                下载 WAV
-              </a>
-              <code className="rounded bg-muted px-1.5 py-0.5 text-[11px] text-muted-foreground">{result.wav_path}</code>
-              <span className="inline-flex items-center gap-1 text-[11px] text-muted-foreground">
-                <Languages className="size-3.5" />
-                {result.language ?? '自动'}
-              </span>
-            </div>
-          </CardContent>
-        </Card>
-      ) : null}
+      <Card>
+        <CardHeader className="pb-3">
+          <CardTitle className="text-sm">合成结果</CardTitle>
+        </CardHeader>
+        <CardContent>
+          <ResultStack
+            entries={resultEntries}
+            empty={<p className="py-6 text-center text-xs text-muted-foreground">合成后的音频会按时间堆叠在这里（最多保留 12 条，切页不丢）。</p>}
+            onRemove={results.remove}
+            onClear={results.clear}
+          />
+        </CardContent>
+      </Card>
     </div>
   );
 }

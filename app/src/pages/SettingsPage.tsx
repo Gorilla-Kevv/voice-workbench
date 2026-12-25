@@ -572,7 +572,7 @@ export function SettingsPage({ settings, update, reset, health, onKeyChange, foc
         </CardContent>
       </Card>
 
-      {/* ============ ② 本地服务：五个 Python 运行时一屏看全，都有开关；:9881 内含能力可单独卸载 ============ */}
+      {/* ============ ② 本地服务：六个 Python 运行时一屏看全，都有开关；:9881 内含能力可单独卸载 ============ */}
       <Card className="lg:col-span-2">
         <CardHeader>
           <CardTitle className="flex items-center gap-2 text-base">
@@ -580,7 +580,7 @@ export function SettingsPage({ settings, update, reset, health, onKeyChange, foc
             本地服务
           </CardTitle>
           <CardDescription>
-            本项目的五个本地模型服务，各有一个连接开关。GPT-SoVITS（:9881）还托管
+            本项目的六个本地模型服务（网易 / IndexTTS / Irodori / GPT-SoVITS v5 / CosyVoice3 / GPT-SoVITS），各有一个连接开关。GPT-SoVITS（:9881）还托管
             RVC / DDSP-SVC / ASR / UVR5，可在下面的「包含能力」里单独卸载模型。
             注意区分两层占用：<strong>服务进程</strong>本身约占几百 MB 显存（torch 上下文），<strong>模型常驻</strong>（数 GB）
             要进页面点「预热」或开机预加载才会发生。不用的服务关掉，进程和显存一起归还。

@@ -221,7 +221,14 @@ class AsrSession:
 
     # ------------------------------------------------------------------ 流式转写
 
-    def stream_transcribe(self, path: str, language: str, chunk_ms: int, max_new_tokens: int = 4) -> dict:
+    def stream_transcribe(
+        self,
+        path: str,
+        language: str,
+        chunk_ms: int,
+        max_new_tokens: int = 4,
+        request_id: str = "",
+    ) -> dict:
         self.ensure_loaded()
         wav, sr = load_wav_16k(path)
         chunk_size = max(1, int(sr * chunk_ms / 1000))
@@ -252,6 +259,7 @@ class AsrSession:
                 emit(
                     {
                         "type": "stream_delta",
+                        "id": request_id,
                         "text": text,
                         "elapsed_sec": round(time.monotonic() - started, 2),
                     }
@@ -341,8 +349,8 @@ def load_wav_16k(path: str) -> tuple:
     data, sr = sf.read(str(p), dtype="float32", always_2d=True)
     mono = data.mean(axis=1)
     if sr != TARGET_SR:
-        ratio = TARGET_SR / sr
-        indices = np.arange(0, len(mono) - 1, ratio)
+        step = sr / TARGET_SR
+        indices = np.arange(0, len(mono) - 1, step)
         mono = np.interp(indices, np.arange(len(mono)), mono).astype("float32")
     return mono, TARGET_SR
 
@@ -409,6 +417,7 @@ def main() -> None:
                     path=str(request["path"]),
                     language=str(request.get("language", "auto")),
                     chunk_ms=int(request.get("chunk_ms", 160)),
+                    request_id=request_id,
                 )
                 emit({"type": "result", "id": request_id, **result})
             elif kind == "shutdown":

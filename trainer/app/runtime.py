@@ -304,6 +304,12 @@ _SMI_CACHE: Dict[str, Any] = {"at": 0.0, "value": None}
 _SMI_CACHE_TTL_SEC = 3.0
 
 
+def invalidate_vram_cache() -> None:
+    """卸载模型后主动失效 nvidia-smi 短缓存，避免下一次准入读到释放前的旧值。"""
+    _SMI_CACHE["at"] = 0.0
+    _SMI_CACHE["value"] = None
+
+
 def _nvidia_smi_free_mb_cached() -> Optional[int]:
     now = time.time()
     if now - _SMI_CACHE["at"] < _SMI_CACHE_TTL_SEC:

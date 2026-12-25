@@ -43,6 +43,7 @@ __all__ = [
     "load_adapter",
     "merge_adapter",
     "unmerge_adapter",
+    "export_merged_checkpoint",
     "save_adapter",
     "apply_adapter",
     "finetune",
@@ -122,16 +123,21 @@ class LoRALayer(nn.Module):
         return self.base(x) + self.lora_b(self.lora_a(self.dropout(x))) * self.scaling
 
     def merged_weight_delta(self) -> torch.Tensor:
-        """把 BA 折合成一个等效的权重增量（用于 merge）。"""
+        """把 BA 折合成与 base.weight 同形状的等效权重增量（用于 merge）。"""
         weight_b = self.lora_b.weight
         weight_a = self.lora_a.weight
         if isinstance(self.base, nn.Linear):
+            # (out, r) @ (r, in) -> (out, in)
             delta = weight_b @ weight_a
+        elif isinstance(self.base, nn.Conv1d):
+            # lora_b: (out, r, k), lora_a: (r, in, 1) -> (out, in, k)
+            delta = torch.einsum("ork,ri->oik", weight_b, weight_a.squeeze(-1))
+        elif isinstance(self.base, nn.ConvTranspose1d):
+            # PyTorch ConvTranspose1d 权重布局为 (in, out, k):
+            # lora_a: (in, r, 1), lora_b: (r, out, k) -> (in, out, k)
+            delta = torch.einsum("ir,rok->iok", weight_a.squeeze(-1), weight_b)
         else:
-            # Conv1d: (out, r, k) × (r, in, 1) -> (out, in, k)
-            delta = torch.einsum("ork,riq->oik", weight_b.squeeze(-1), weight_a.squeeze(-1)).unsqueeze(-1)
-            if isinstance(self.base, nn.ConvTranspose1d):
-                delta = delta.transpose(0, 1)
+            raise TypeError("不支持合并的 LoRA 层：%s" % type(self.base).__name__)
         return delta * self.scaling
 
 
@@ -221,6 +227,29 @@ def load_adapter(model: nn.Module, state: Dict[str, torch.Tensor]) -> int:
     return applied
 
 
+def _apply_delta_to_module(base: nn.Module, delta: torch.Tensor, sign: float = 1.0) -> bool:
+    """将 LoRA 权重增量安全折入（或撤出）原层，兼容 weight_norm 参数化层。"""
+    if hasattr(base, "weight_g") and hasattr(base, "weight_v"):
+        weight_g = base.weight_g.data
+        weight_v = base.weight_v.data
+        effective = torch._weight_norm(weight_v.float(), weight_g.float(), 0)
+        if delta.shape != effective.shape:
+            return False
+        updated = effective + sign * delta.to(effective.device, effective.dtype)
+        new_g = torch.norm_except_dim(updated, 2, 0)
+        weight_g.copy_(new_g.to(weight_g.dtype))
+        weight_v.copy_(updated.to(weight_v.dtype))
+        return True
+    base_weight = getattr(base, "weight", None)
+    if base_weight is None or delta.shape != base_weight.shape:
+        return False
+    if sign >= 0:
+        base_weight.data.add_(delta.to(base_weight.device, base_weight.dtype))
+    else:
+        base_weight.data.sub_(delta.to(base_weight.device, base_weight.dtype))
+    return True
+
+
 def merge_adapter(model: nn.Module) -> int:
     """把 LoRA 增量折进底模权重（推理更快，但切换音色要重新注入）。"""
     merged = 0
@@ -228,9 +257,7 @@ def merge_adapter(model: nn.Module) -> int:
         if not isinstance(module, LoRALayer):
             continue
         delta = module.merged_weight_delta()
-        base_weight = module.base.weight.data
-        if delta.shape == base_weight.shape:
-            base_weight.add_(delta.to(base_weight.device, base_weight.dtype))
+        if _apply_delta_to_module(module.base, delta, sign=1.0):
             merged += 1
     return merged
 
@@ -242,11 +269,52 @@ def unmerge_adapter(model: nn.Module) -> int:
         if not isinstance(module, LoRALayer):
             continue
         delta = module.merged_weight_delta()
-        base_weight = module.base.weight.data
-        if delta.shape == base_weight.shape:
-            base_weight.sub_(delta.to(base_weight.device, base_weight.dtype))
+        if _apply_delta_to_module(module.base, delta, sign=-1.0):
             unmerged += 1
     return unmerged
+
+
+def export_merged_checkpoint(
+    base_ckpt: Dict[str, Any],
+    model: nn.Module,
+    out_path: Path,
+    info_note: str = "",
+) -> int:
+    """导出真正折入 LoRA 增量的 RVC checkpoint（保留原 config/version/f0/sr）。"""
+    out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    merged_ckpt = dict(base_ckpt)
+    weight = dict(base_ckpt.get("weight") or {})
+    merged = 0
+
+    for name, module in model.named_modules():
+        if not isinstance(module, LoRALayer):
+            continue
+        delta = module.merged_weight_delta().detach().cpu().float()
+        key_w = "%s.weight" % name
+        key_g = "%s.weight_g" % name
+        key_v = "%s.weight_v" % name
+        if key_w in weight and torch.is_tensor(weight[key_w]) and weight[key_w].shape == delta.shape:
+            orig = weight[key_w]
+            weight[key_w] = (orig.float() + delta).to(orig.dtype)
+            merged += 1
+        elif key_g in weight and key_v in weight and torch.is_tensor(weight[key_g]) and torch.is_tensor(weight[key_v]):
+            orig_g = weight[key_g]
+            orig_v = weight[key_v]
+            effective = torch._weight_norm(orig_v.float(), orig_g.float(), 0)
+            if effective.shape == delta.shape:
+                updated = effective + delta
+                weight[key_g] = torch.norm_except_dim(updated, 2, 0).to(orig_g.dtype)
+                weight[key_v] = updated.to(orig_v.dtype)
+                merged += 1
+
+    merged_ckpt["weight"] = weight
+    if info_note:
+        merged_ckpt["info"] = info_note
+    # 走文件对象而非路径字符串（规避 Windows 奇数个非 ASCII 字符路径 bug）
+    with open(out_path, "wb") as handle:
+        torch.save(merged_ckpt, handle)
+    return merged
 
 
 def save_adapter(model: nn.Module, path: Path, meta: Optional[Dict[str, Any]] = None) -> Path:
@@ -360,6 +428,7 @@ def finetune(
     learning_rate: float = 1e-4,
     device: Optional[str] = None,
     progress=None,
+    merged_out_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """在已准备好的数据集上做 LoRA 微调（非对抗式：mel 重建 + KL）。
 
@@ -485,7 +554,7 @@ def finetune(
 
     out_path = Path(out_path)
     save_adapter(model, out_path, {"config": config.to_dict(), "base": str(base_model), "epochs": epochs})
-    return {
+    result: Dict[str, Any] = {
         "adapter": str(out_path),
         "base": str(base_model),
         "epochs": epochs,
@@ -494,6 +563,17 @@ def finetune(
         "trainable_params": info["trainable"],
         "elapsed_s": round(time.time() - started, 1),
     }
+    if merged_out_path is not None:
+        merged_layers = export_merged_checkpoint(
+            ckpt,
+            model,
+            Path(merged_out_path),
+            info_note="RVC LoRA 合并：base=%s, rank=%d, alpha=%s, epochs=%d"
+            % (Path(base_model).name, config.rank, config.alpha, epochs),
+        )
+        result["merged_layers"] = merged_layers
+        result["merged_model"] = str(merged_out_path)
+    return result
 
 
 def _load_filelist(path: Path) -> List[List[str]]:

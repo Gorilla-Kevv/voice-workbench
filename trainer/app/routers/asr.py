@@ -228,6 +228,8 @@ def register(app: FastAPI, ctx) -> None:
             required_mb=catalog.required_vram_mb(
                 resolved["backend"], resolved["size"], resolved["precision"], resolved["model"]
             ),
+            keep_resident=True,
+            already_loaded=bool(ctx.asr.status().get("loaded")),
         )
         try:
             status = ctx.asr.load(
@@ -238,13 +240,16 @@ def register(app: FastAPI, ctx) -> None:
                 model=resolved["model"],
                 channel=resolved["channel"],
             )
+        except Exception:
+            handle.release(unload=True)
+            raise
         finally:
             handle.release()
         return {"ok": True, **status}
 
     @app.post("/v1/asr/models/unload", tags=["asr"])
     def asr_unload_model() -> Any:
-        ctx.asr.unload()
+        ctx.engines.release("asr", unload=True)
         return {"ok": True, "message": "已释放 ASR 模型"}
 
     @app.post("/v1/asr/transcribe", tags=["asr"])
@@ -276,6 +281,8 @@ def register(app: FastAPI, ctx) -> None:
             required_mb=catalog.required_vram_mb(
                 resolved["backend"], resolved["size"], resolved["precision"], resolved["model"]
             ),
+            keep_resident=True,
+            already_loaded=bool(ctx.asr.status().get("loaded")),
         )
         try:
             result = await asyncio.to_thread(

@@ -193,6 +193,10 @@ function streamToTemp(req: Request, filename: string): Promise<{ tempPath: strin
     });
     out.on('drain', () => req.resume());
     req.on('error', fail);
+    req.on('aborted', () => fail(new Error('上传连接已中断')));
+    req.on('close', () => {
+      if (!req.complete) fail(new Error('上传未完成即断开'));
+    });
     out.on('error', fail);
     req.on('end', () => {
       out.end(() => {
